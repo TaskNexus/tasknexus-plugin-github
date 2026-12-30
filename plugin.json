@@ -1,0 +1,1272 @@
+{
+  "id": "github",
+  "name": "GitHub 集成",
+  "version": "1.0.0",
+  "description": "提供项目级 GitHub OAuth 与 Access Token 配置、仓库下拉搜索、GitHub 仓库参数控件、个人多项目 GitHub 账号绑定与令牌刷新、工作流执行时 AUTH_GITHUB_* 环境变量注入，以及 Push / PR / Tag / Actions Workflow Run / Release 5 类工作流自动触发器与 MCP 查询工具。",
+  "author": "TaskNexus",
+  "homepage": "https://github.com/TaskNexus/tasknexus-plugin-github",
+  "icon": "_assets/icon.svg",
+  "icon_dark": "_assets/icon_dark.svg",
+  "category": "devops",
+  "tags": [
+    "git",
+    "github",
+    "oauth",
+    "workflow",
+    "trigger",
+    "mcp"
+  ],
+  "min_platform_version": "1.0.0",
+  "sdk_version": "^2.16.0",
+  "backend": {
+    "binary": "bin/tasknexus-plugin-github-worker",
+    "requires_host_db": true,
+    "requires_host_secret_key": true
+  },
+  "frontend": {
+    "entry": "frontend/dist/index.js",
+    "styles": [
+      "frontend/dist/style.css"
+    ],
+    "public": false
+  },
+  "runtime": "http_worker",
+  "permissions": {
+    "github.view": "REPORTER",
+    "github.oauth.bind": "REPORTER",
+    "github.repository.read": "REPORTER",
+    "github.repository.write": "DEVELOPER",
+    "github.workflow.trigger": "DEVELOPER",
+    "github.config.manage": "MAINTAINER",
+    "github.trigger.manage": "MAINTAINER"
+  },
+  "permission_groups": [
+    {
+      "key": "github",
+      "label_zh": "GitHub 集成",
+      "label_en": "GitHub Integration",
+      "permissions": [
+        {
+          "key": "github.view",
+          "label_zh": "查看 GitHub 集成状态",
+          "label_en": "View GitHub status",
+          "default_role": "REPORTER"
+        },
+        {
+          "key": "github.oauth.bind",
+          "label_zh": "绑定个人 GitHub 账号",
+          "label_en": "Bind personal GitHub account",
+          "default_role": "REPORTER"
+        },
+        {
+          "key": "github.repository.read",
+          "label_zh": "查询 GitHub 仓库与提交",
+          "label_en": "Read GitHub repositories and commits",
+          "default_role": "REPORTER"
+        },
+        {
+          "key": "github.repository.write",
+          "label_zh": "创建标签、拉取请求与发布",
+          "label_en": "Create tags, pull requests, and releases",
+          "default_role": "DEVELOPER"
+        },
+        {
+          "key": "github.workflow.trigger",
+          "label_zh": "触发 GitHub Actions 工作流",
+          "label_en": "Trigger GitHub Actions workflows",
+          "default_role": "DEVELOPER"
+        },
+        {
+          "key": "github.config.manage",
+          "label_zh": "管理项目 GitHub 配置与测试令牌",
+          "label_en": "Manage project GitHub config and test token",
+          "default_role": "MAINTAINER"
+        },
+        {
+          "key": "github.trigger.manage",
+          "label_zh": "管理 GitHub 触发器与 Webhook 同步",
+          "label_en": "Manage GitHub triggers and webhook sync",
+          "default_role": "MAINTAINER"
+        }
+      ]
+    }
+  ],
+  "services": [
+    "github.oauth",
+    "github.repositories",
+    "git_provider.github"
+  ],
+  "third_party_account_providers": [
+    {
+      "key": "github",
+      "label_zh": "GitHub 账号",
+      "label_en": "GitHub account",
+      "env_vars": [
+        "AUTH_GITHUB_BASE_URL",
+        "AUTH_GITHUB_API_BASE_URL",
+        "AUTH_GITHUB_TOKEN",
+        "AUTH_GITHUB_ACCESS_TOKEN",
+        "AUTH_GITHUB_TOKEN_TYPE",
+        "AUTH_GITHUB_SCOPE",
+        "AUTH_GITHUB_EXPIRES_AT",
+        "AUTH_GITHUB_USER_ID",
+        "AUTH_GITHUB_USERNAME",
+        "AUTH_GITHUB_EMAIL"
+      ],
+      "unconfigured_message": "当前项目尚未配置 GitHub OAuth，请联系项目管理员在插件配置中完成设置。",
+      "unbound_message": "当前工作流需要当前项目的 GitHub 授权，请先在个人设置绑定该项目对应的 GitHub 账号。"
+    }
+  ],
+  "git_providers": [
+    {
+      "key": "github",
+      "label_zh": "GitHub",
+      "label_en": "GitHub"
+    }
+  ],
+  "param_control_types": [
+    {
+      "key": "github_project",
+      "supported_value_types": [
+        "int"
+      ],
+      "multi_value_default": false,
+      "label_zh": "GitHub 仓库（ID）",
+      "label_en": "GitHub repository (ID)"
+    },
+    {
+      "key": "github_repository",
+      "supported_value_types": [
+        "string"
+      ],
+      "multi_value_default": false,
+      "label_zh": "GitHub 仓库（地址）",
+      "label_en": "GitHub repository (URL)"
+    },
+    {
+      "key": "github_repositories",
+      "supported_value_types": [
+        "string"
+      ],
+      "multi_value_default": true,
+      "label_zh": "GitHub 仓库（多选）",
+      "label_en": "GitHub repositories (Multi)"
+    }
+  ],
+  "api_mounts": [
+    "/api/auth/github",
+    "/api/github"
+  ],
+  "anonymous_routes": [
+    "/api/github/oauth/callback"
+  ],
+  "components": [
+    {
+      "code": "github_create_tag",
+      "name": "创建 GitHub 标签",
+      "category": "DevOps",
+      "version": "1.0.0",
+      "description": "在指定 GitHub 仓库与分支或提交上创建 Git 标签",
+      "inputs_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "integer",
+            "description": "TaskNexus 项目 ID（可选，默认回退至工作流上下文项目）"
+          },
+          "base_url": {
+            "type": "string",
+            "description": "GitHub 实例地址（可选，默认读取项目或全局配置）"
+          },
+          "token": {
+            "type": "string",
+            "description": "GitHub Access Token（可选，未传时读取项目或全局配置）"
+          },
+          "repository_id": {
+            "type": "integer",
+            "description": "GitHub 仓库数字 ID"
+          },
+          "repo_full_name": {
+            "type": "string",
+            "description": "GitHub 仓库路径（owner/repo）"
+          },
+          "repo_url": {
+            "type": "string",
+            "description": "GitHub 仓库克隆地址"
+          },
+          "tag_name": {
+            "type": "string",
+            "description": "待创建的标签名称"
+          },
+          "ref_name": {
+            "type": "string",
+            "description": "目标分支名或提交 SHA（留空时自动使用仓库默认分支）"
+          },
+          "message": {
+            "type": "string",
+            "description": "附注标签说明（填写时创建附注标签，留空创建轻量标签）"
+          }
+        },
+        "required": [
+          "tag_name"
+        ]
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "tag_name": {
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          },
+          "sha": {
+            "type": "string"
+          },
+          "object_type": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "code": "github_create_pull_request",
+      "name": "创建 GitHub PR",
+      "category": "DevOps",
+      "version": "1.0.0",
+      "description": "调用 GitHub REST API 创建 Pull Request 并可选指派评审人与标签",
+      "inputs_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "integer",
+            "description": "TaskNexus 项目 ID（可选）"
+          },
+          "base_url": {
+            "type": "string",
+            "description": "GitHub 实例地址（可选）"
+          },
+          "token": {
+            "type": "string",
+            "description": "GitHub Access Token（可选）"
+          },
+          "repository_id": {
+            "type": "integer",
+            "description": "GitHub 仓库数字 ID"
+          },
+          "repo_full_name": {
+            "type": "string",
+            "description": "GitHub 仓库路径（owner/repo）"
+          },
+          "repo_url": {
+            "type": "string",
+            "description": "GitHub 仓库克隆地址"
+          },
+          "head": {
+            "type": "string",
+            "description": "源分支名称（跨仓可使用 owner:branch）"
+          },
+          "base": {
+            "type": "string",
+            "description": "目标分支名称（留空时自动使用仓库默认分支）"
+          },
+          "title": {
+            "type": "string",
+            "description": "Pull Request 标题"
+          },
+          "body": {
+            "type": "string",
+            "description": "Pull Request 描述内容"
+          },
+          "draft": {
+            "type": "boolean",
+            "description": "是否创建为草稿 PR"
+          },
+          "maintainer_can_modify": {
+            "type": "boolean",
+            "description": "是否允许维护者修改源分支"
+          },
+          "assignees": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "指派人 GitHub 用户名列表"
+          },
+          "reviewers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "评审人 GitHub 用户名列表"
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "PR 标签列表或逗号分隔字符串"
+          }
+        },
+        "required": [
+          "head",
+          "title"
+        ]
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "number": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "draft": {
+            "type": "boolean"
+          },
+          "html_url": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "code": "github_trigger_workflow",
+      "name": "触发 GitHub Actions",
+      "category": "DevOps",
+      "version": "1.0.0",
+      "description": "通过 workflow_dispatch 事件触发指定 GitHub Actions 工作流",
+      "inputs_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "integer",
+            "description": "TaskNexus 项目 ID（可选）"
+          },
+          "base_url": {
+            "type": "string",
+            "description": "GitHub 实例地址（可选）"
+          },
+          "token": {
+            "type": "string",
+            "description": "GitHub Access Token（可选）"
+          },
+          "repository_id": {
+            "type": "integer",
+            "description": "GitHub 仓库数字 ID"
+          },
+          "repo_full_name": {
+            "type": "string",
+            "description": "GitHub 仓库路径（owner/repo）"
+          },
+          "repo_url": {
+            "type": "string",
+            "description": "GitHub 仓库克隆地址"
+          },
+          "workflow_id": {
+            "type": "string",
+            "description": "工作流文件名（如 build-release.yml）或数字 ID"
+          },
+          "ref_name": {
+            "type": "string",
+            "description": "目标分支或标签（留空时自动使用仓库默认分支）"
+          },
+          "workflow_inputs": {
+            "type": "object",
+            "description": "传递给 workflow_dispatch 的 inputs 对象"
+          }
+        },
+        "required": [
+          "workflow_id"
+        ]
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "repo_full_name": {
+            "type": "string"
+          },
+          "workflow_id": {
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "code": "github_create_release",
+      "name": "创建 GitHub Release",
+      "category": "DevOps",
+      "version": "1.0.0",
+      "description": "在指定 GitHub 仓库创建正式发布或预发布 Release",
+      "inputs_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "integer",
+            "description": "TaskNexus 项目 ID（可选）"
+          },
+          "base_url": {
+            "type": "string",
+            "description": "GitHub 实例地址（可选）"
+          },
+          "token": {
+            "type": "string",
+            "description": "GitHub Access Token（可选）"
+          },
+          "repository_id": {
+            "type": "integer",
+            "description": "GitHub 仓库数字 ID"
+          },
+          "repo_full_name": {
+            "type": "string",
+            "description": "GitHub 仓库路径（owner/repo）"
+          },
+          "repo_url": {
+            "type": "string",
+            "description": "GitHub 仓库克隆地址"
+          },
+          "tag_name": {
+            "type": "string",
+            "description": "发布标签名称（如 v1.0.0）"
+          },
+          "target_commitish": {
+            "type": "string",
+            "description": "目标分支或提交 SHA（可选）"
+          },
+          "name": {
+            "type": "string",
+            "description": "Release 标题（留空默认同 tag_name）"
+          },
+          "body": {
+            "type": "string",
+            "description": "Release 说明正文"
+          },
+          "draft": {
+            "type": "boolean",
+            "description": "是否保存为草稿"
+          },
+          "prerelease": {
+            "type": "boolean",
+            "description": "是否标记为预发布"
+          },
+          "generate_release_notes": {
+            "type": "boolean",
+            "description": "是否由 GitHub 自动生成变更日志"
+          }
+        },
+        "required": [
+          "tag_name"
+        ]
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "tag_name": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "draft": {
+            "type": "boolean"
+          },
+          "prerelease": {
+            "type": "boolean"
+          },
+          "html_url": {
+            "type": "string"
+          },
+          "upload_url": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ],
+  "triggers": [
+    {
+      "key": "push",
+      "name": "GitHub Push",
+      "description": "代码推送到分支时按分支、变更文件路径、提交者与提交信息过滤并自动触发工作流。",
+      "icon": "icon-[ri--github-line]",
+      "category": "GitHub 触发器",
+      "kind": "webhook",
+      "supports_auto_sync": true,
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "repository_id": {
+            "type": "integer",
+            "description": "目标 GitHub 仓库 ID"
+          },
+          "repository_path": {
+            "type": "string",
+            "description": "目标仓库路径（owner/repo，支持通配符）"
+          },
+          "repository_url": {
+            "type": "string",
+            "description": "目标仓库地址"
+          },
+          "enable_ssl_verification": {
+            "type": "boolean",
+            "default": true
+          },
+          "branch_patterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "branch_exclude_patterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "path_include_patterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "path_exclude_patterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "author_patterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "commit_message_pattern": {
+            "type": "string"
+          },
+          "ignore_branch_delete": {
+            "type": "boolean",
+            "default": true
+          },
+          "ignore_skip_ci": {
+            "type": "boolean",
+            "default": true
+          }
+        }
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "event_type": {
+            "type": "string"
+          },
+          "repo_id": {
+            "type": "integer"
+          },
+          "repo_name": {
+            "type": "string"
+          },
+          "repo_path": {
+            "type": "string"
+          },
+          "repo_url": {
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          },
+          "before_sha": {
+            "type": "string"
+          },
+          "commit_sha": {
+            "type": "string"
+          },
+          "commit_short_sha": {
+            "type": "string"
+          },
+          "commit_message": {
+            "type": "string"
+          },
+          "commit_title": {
+            "type": "string"
+          },
+          "commit_url": {
+            "type": "string"
+          },
+          "pusher_name": {
+            "type": "string"
+          },
+          "pusher_username": {
+            "type": "string"
+          },
+          "pusher_email": {
+            "type": "string"
+          },
+          "changed_files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "commits_count": {
+            "type": "integer"
+          },
+          "raw_payload": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    {
+      "key": "pull_request",
+      "name": "GitHub Pull Request",
+      "description": "Pull Request 创建、同步、合并或关闭时按动作、分支、标签与草稿状态过滤触发。",
+      "icon": "icon-[ri--git-pull-request-line]",
+      "category": "GitHub 触发器",
+      "kind": "webhook",
+      "supports_auto_sync": true,
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "repository_id": {
+            "type": "integer"
+          },
+          "repository_path": {
+            "type": "string"
+          },
+          "repository_url": {
+            "type": "string"
+          },
+          "enable_ssl_verification": {
+            "type": "boolean",
+            "default": true
+          },
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "opened",
+                "synchronize",
+                "reopened",
+                "closed",
+                "merged",
+                "ready_for_review",
+                "edited",
+                "labeled"
+              ]
+            },
+            "default": [
+              "opened",
+              "synchronize"
+            ]
+          },
+          "source_branch_patterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "target_branch_patterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "label_patterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "skip_draft": {
+            "type": "boolean",
+            "default": true
+          }
+        }
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "event_type": {
+            "type": "string"
+          },
+          "repo_id": {
+            "type": "integer"
+          },
+          "repo_name": {
+            "type": "string"
+          },
+          "repo_path": {
+            "type": "string"
+          },
+          "repo_url": {
+            "type": "string"
+          },
+          "pr_number": {
+            "type": "integer"
+          },
+          "pr_id": {
+            "type": "integer"
+          },
+          "pr_action": {
+            "type": "string"
+          },
+          "pr_state": {
+            "type": "string"
+          },
+          "pr_merged": {
+            "type": "boolean"
+          },
+          "pr_title": {
+            "type": "string"
+          },
+          "pr_body": {
+            "type": "string"
+          },
+          "pr_url": {
+            "type": "string"
+          },
+          "source_branch": {
+            "type": "string"
+          },
+          "target_branch": {
+            "type": "string"
+          },
+          "head_sha": {
+            "type": "string"
+          },
+          "author_username": {
+            "type": "string"
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "is_draft": {
+            "type": "boolean"
+          },
+          "raw_payload": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    {
+      "key": "tag_push",
+      "name": "GitHub Tag Push",
+      "description": "推送符合规则的 Git 标签（refs/tags/*）时自动触发工作流。",
+      "icon": "icon-[ri--price-tag-3-line]",
+      "category": "GitHub 触发器",
+      "kind": "webhook",
+      "supports_auto_sync": true,
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "repository_id": {
+            "type": "integer"
+          },
+          "repository_path": {
+            "type": "string"
+          },
+          "repository_url": {
+            "type": "string"
+          },
+          "enable_ssl_verification": {
+            "type": "boolean",
+            "default": true
+          },
+          "tag_patterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tag_exclude_patterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ignore_tag_delete": {
+            "type": "boolean",
+            "default": true
+          }
+        }
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "event_type": {
+            "type": "string"
+          },
+          "repo_id": {
+            "type": "integer"
+          },
+          "repo_name": {
+            "type": "string"
+          },
+          "repo_path": {
+            "type": "string"
+          },
+          "repo_url": {
+            "type": "string"
+          },
+          "tag_name": {
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          },
+          "commit_sha": {
+            "type": "string"
+          },
+          "commit_short_sha": {
+            "type": "string"
+          },
+          "pusher_name": {
+            "type": "string"
+          },
+          "pusher_username": {
+            "type": "string"
+          },
+          "raw_payload": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    {
+      "key": "workflow_run",
+      "name": "GitHub Actions Workflow Run",
+      "description": "GitHub Actions 工作流运行达到指定状态或结论（如 success / failure）时自动触发。",
+      "icon": "icon-[ri--git-commit-line]",
+      "category": "GitHub 触发器",
+      "kind": "webhook",
+      "supports_auto_sync": true,
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "repository_id": {
+            "type": "integer"
+          },
+          "repository_path": {
+            "type": "string"
+          },
+          "repository_url": {
+            "type": "string"
+          },
+          "enable_ssl_verification": {
+            "type": "boolean",
+            "default": true
+          },
+          "conclusions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "success",
+                "failure",
+                "cancelled",
+                "skipped",
+                "timed_out",
+                "action_required",
+                "neutral"
+              ]
+            },
+            "default": [
+              "success"
+            ]
+          },
+          "workflow_patterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "branch_patterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "event_type": {
+            "type": "string"
+          },
+          "repo_id": {
+            "type": "integer"
+          },
+          "repo_name": {
+            "type": "string"
+          },
+          "repo_path": {
+            "type": "string"
+          },
+          "repo_url": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "integer"
+          },
+          "run_number": {
+            "type": "integer"
+          },
+          "workflow_name": {
+            "type": "string"
+          },
+          "run_status": {
+            "type": "string"
+          },
+          "run_conclusion": {
+            "type": "string"
+          },
+          "head_branch": {
+            "type": "string"
+          },
+          "head_sha": {
+            "type": "string"
+          },
+          "trigger_event": {
+            "type": "string"
+          },
+          "run_url": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "raw_payload": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    {
+      "key": "release",
+      "name": "GitHub Release",
+      "description": "发布、创建、编辑或删除 GitHub Release 时自动触发工作流。",
+      "icon": "icon-[ri--rocket-2-line]",
+      "category": "GitHub 触发器",
+      "kind": "webhook",
+      "supports_auto_sync": true,
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "repository_id": {
+            "type": "integer"
+          },
+          "repository_path": {
+            "type": "string"
+          },
+          "repository_url": {
+            "type": "string"
+          },
+          "enable_ssl_verification": {
+            "type": "boolean",
+            "default": true
+          },
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "published",
+                "created",
+                "edited",
+                "deleted",
+                "prereleased",
+                "released"
+              ]
+            },
+            "default": [
+              "published"
+            ]
+          },
+          "tag_patterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "skip_draft": {
+            "type": "boolean",
+            "default": true
+          },
+          "skip_prerelease": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "event_type": {
+            "type": "string"
+          },
+          "repo_id": {
+            "type": "integer"
+          },
+          "repo_name": {
+            "type": "string"
+          },
+          "repo_path": {
+            "type": "string"
+          },
+          "repo_url": {
+            "type": "string"
+          },
+          "release_id": {
+            "type": "integer"
+          },
+          "release_action": {
+            "type": "string"
+          },
+          "release_name": {
+            "type": "string"
+          },
+          "tag_name": {
+            "type": "string"
+          },
+          "release_body": {
+            "type": "string"
+          },
+          "release_url": {
+            "type": "string"
+          },
+          "target_commitish": {
+            "type": "string"
+          },
+          "is_draft": {
+            "type": "boolean"
+          },
+          "is_prerelease": {
+            "type": "boolean"
+          },
+          "published_at": {
+            "type": "string"
+          },
+          "raw_payload": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  ],
+  "mcp_tools": [
+    {
+      "name": "github_list_branches",
+      "description": "查询 GitHub 仓库分支列表",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "integer",
+            "description": "TaskNexus 项目 ID（可选）"
+          },
+          "base_url": {
+            "type": "string",
+            "description": "GitHub 实例地址（可选）"
+          },
+          "token": {
+            "type": "string",
+            "description": "GitHub Access Token（可选）"
+          },
+          "repository_id": {
+            "type": "integer",
+            "description": "GitHub 仓库数字 ID"
+          },
+          "repo_full_name": {
+            "type": "string",
+            "description": "GitHub 仓库路径（owner/repo）"
+          },
+          "repo_url": {
+            "type": "string",
+            "description": "GitHub 仓库地址"
+          },
+          "search": {
+            "type": "string",
+            "description": "分支名关键词过滤"
+          },
+          "page": {
+            "type": "integer",
+            "description": "页码"
+          },
+          "per_page": {
+            "type": "integer",
+            "description": "每页数量（1-100）"
+          }
+        }
+      }
+    },
+    {
+      "name": "github_get_commit",
+      "description": "查询 GitHub 仓库指定提交详情",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "integer",
+            "description": "TaskNexus 项目 ID（可选）"
+          },
+          "base_url": {
+            "type": "string",
+            "description": "GitHub 实例地址（可选）"
+          },
+          "token": {
+            "type": "string",
+            "description": "GitHub Access Token（可选）"
+          },
+          "repository_id": {
+            "type": "integer",
+            "description": "GitHub 仓库数字 ID"
+          },
+          "repo_full_name": {
+            "type": "string",
+            "description": "GitHub 仓库路径（owner/repo）"
+          },
+          "repo_url": {
+            "type": "string",
+            "description": "GitHub 仓库地址"
+          },
+          "commit_sha": {
+            "type": "string",
+            "description": "提交 SHA 或分支/标签名"
+          }
+        },
+        "required": [
+          "commit_sha"
+        ]
+      }
+    },
+    {
+      "name": "github_list_pull_requests",
+      "description": "查询 GitHub 仓库的 Pull Request 列表",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "integer",
+            "description": "TaskNexus 项目 ID（可选）"
+          },
+          "base_url": {
+            "type": "string",
+            "description": "GitHub 实例地址（可选）"
+          },
+          "token": {
+            "type": "string",
+            "description": "GitHub Access Token（可选）"
+          },
+          "repository_id": {
+            "type": "integer",
+            "description": "GitHub 仓库数字 ID"
+          },
+          "repo_full_name": {
+            "type": "string",
+            "description": "GitHub 仓库路径（owner/repo）"
+          },
+          "repo_url": {
+            "type": "string",
+            "description": "GitHub 仓库地址"
+          },
+          "state": {
+            "type": "string",
+            "description": "PR 状态（open / closed / all）"
+          },
+          "head": {
+            "type": "string",
+            "description": "按源分支过滤（user:ref-name）"
+          },
+          "base": {
+            "type": "string",
+            "description": "按目标分支过滤"
+          },
+          "page": {
+            "type": "integer",
+            "description": "页码"
+          },
+          "per_page": {
+            "type": "integer",
+            "description": "每页数量（1-100）"
+          }
+        }
+      }
+    },
+    {
+      "name": "github_list_releases",
+      "description": "查询 GitHub 仓库的 Release 发布列表",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "integer",
+            "description": "TaskNexus 项目 ID（可选）"
+          },
+          "base_url": {
+            "type": "string",
+            "description": "GitHub 实例地址（可选）"
+          },
+          "token": {
+            "type": "string",
+            "description": "GitHub Access Token（可选）"
+          },
+          "repository_id": {
+            "type": "integer",
+            "description": "GitHub 仓库数字 ID"
+          },
+          "repo_full_name": {
+            "type": "string",
+            "description": "GitHub 仓库路径（owner/repo）"
+          },
+          "repo_url": {
+            "type": "string",
+            "description": "GitHub 仓库地址"
+          },
+          "page": {
+            "type": "integer",
+            "description": "页码"
+          },
+          "per_page": {
+            "type": "integer",
+            "description": "每页数量（1-100）"
+          }
+        }
+      }
+    }
+  ]
+}
