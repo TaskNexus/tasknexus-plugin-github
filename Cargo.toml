@@ -1,6 +1,6 @@
 [package]
 name = "tasknexus-plugin-github"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 license = "MIT"
 
@@ -17,6 +17,7 @@ chrono = { version = "0.4", features = ["serde"] }
 dashmap = "6.1"
 hex = "0.4"
 hmac = "0.12"
+jsonwebtoken = "9.3"
 rand = "0.8"
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -31,3 +32,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1.16", features = ["v7", "serde"] }
+
+[dev-dependencies]
+rsa = { version = "0.9", features = ["pem"] }

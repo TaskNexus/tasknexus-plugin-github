@@ -21,6 +21,8 @@ pub struct SignedOAuthState {
     pub project_id: i64,
     pub nonce: String,
     pub expires_at: i64,
+    #[serde(default)]
+    pub purpose: String,
 }
 
 pub fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
@@ -143,6 +145,16 @@ pub fn create_signed_oauth_state(
     project_id: i64,
     ttl_seconds: i64,
 ) -> Result<String, String> {
+    create_signed_oauth_state_with_purpose(signing_secret, user_id, project_id, ttl_seconds, "personal")
+}
+
+pub fn create_signed_oauth_state_with_purpose(
+    signing_secret: &str,
+    user_id: i64,
+    project_id: i64,
+    ttl_seconds: i64,
+    purpose: &str,
+) -> Result<String, String> {
     if signing_secret.trim().is_empty() {
         return Err("缺少 OAuth state 签名密钥，无法发起 GitHub 授权。".to_string());
     }
@@ -156,6 +168,7 @@ pub fn create_signed_oauth_state(
         project_id,
         nonce: hex::encode(nonce_bytes),
         expires_at: Utc::now().timestamp() + ttl_seconds,
+        purpose: purpose.trim().to_string(),
     };
     let serialized = serde_json::to_vec(&payload)
         .map_err(|error| format!("序列化 OAuth state 失败：{error}"))?;

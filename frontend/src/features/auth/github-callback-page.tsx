@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate, useSearchParams } from 'react-router'
-import { AuthStatus, errorMessage } from '@tasknexus/plugin-sdk'
+import { AuthStatus, buildPluginConfigPath, errorMessage } from '@tasknexus/plugin-sdk'
 import { GITHUB_OAUTH_STATE_KEY } from '@/features/personal/github-bindings-card'
 import { githubApi } from '@/service/github'
 
@@ -41,12 +41,17 @@ export function GitHubCallbackPage() {
     githubApi
       .bind({ code: params.get('code') || '', state: params.get('state') || '' })
       .then(
-        () => {
+        (result) => {
           setBindState({ status: 'success' })
-          window.setTimeout(
-            () => navigate('/?settings=integrations&github=bound', { replace: true }),
-            600,
-          )
+          const target =
+            result?.purpose === 'project_connect' && result.project_id
+              ? `${buildPluginConfigPath('github', {
+                  scope: 'project',
+                  section: 'oauth',
+                  projectId: result.project_id,
+                })}&github_project=connected`
+              : '/?settings=integrations&github=bound'
+          window.setTimeout(() => navigate(target, { replace: true }), 600)
         },
         (error) =>
           setBindState({

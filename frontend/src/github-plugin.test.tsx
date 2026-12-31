@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import githubPlugin from './index'
+import { githubSettingsLocale } from './locales'
 import { normalizeGithubScopes } from './features/settings/github-scopes'
 import { GITHUB_WORKFLOW_TRIGGERS } from './features/triggers/github-trigger-definitions'
 
@@ -20,6 +21,13 @@ describe('tasknexus-plugin-github', () => {
     ])
     expect(githubPlugin.thirdPartyAccounts?.[0]?.key).toBe('github')
     expect(githubPlugin.publicRoutes?.[0]?.path).toBe('auth/github/callback')
+  })
+
+  it('exposes dual pure-app authentication mode labels without manual PAT fields', () => {
+    expect(githubSettingsLocale.zh.modeOAuthApp).toBe('GitHub OAuth App')
+    expect(githubSettingsLocale.zh.modeGitHubApp).toBe('GitHub App')
+    expect(githubSettingsLocale.zh.authorizeConnect).toBeTruthy()
+    expect(githubSettingsLocale.zh.detectInstallations).toBeTruthy()
   })
 
   it('normalizes github oauth scopes in canonical order', () => {

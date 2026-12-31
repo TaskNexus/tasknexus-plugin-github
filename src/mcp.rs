@@ -32,15 +32,15 @@ pub async fn internal_call_mcp(
     {
         return error_response(status, message);
     }
-    let (_, api_base_url, token) =
+    let (_, api_base_url, token, _) =
         match resolve_github_credentials_with_context(&state, &arguments, context).await {
-            Ok(triple) => triple,
-            Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
+            Ok(quad) => quad,
+            Err((status, error)) => return error_response(status, error),
         };
     if token.is_empty() {
         return error_response(
             StatusCode::BAD_REQUEST,
-            "缺少 GitHub Access Token，请在参数或项目 GitHub 插件设置中配置。",
+            "缺少 GitHub 应用授权凭据，请在项目 GitHub 插件设置中完成 OAuth App 授权或 GitHub App 配置。",
         );
     }
     let full_name = match resolve_repo_full_name(&state, &api_base_url, &token, &arguments, context).await {

@@ -108,6 +108,32 @@ export const Field = ({ label, children }: { label?: string; children?: ReactNod
   createElement('div', null, createElement('label', null, label), children)
 
 export const Input = (props: Record<string, unknown>) => createElement('input', props)
+export const Textarea = (props: Record<string, unknown>) => createElement('textarea', props)
+export const SegmentedControl = ({
+  value,
+  options,
+  onChange,
+}: {
+  value: string
+  options: Array<{ value: string; label: string }>
+  onChange: (val: string) => void
+}) =>
+  createElement(
+    'div',
+    null,
+    options.map((opt) =>
+      createElement(
+        'button',
+        {
+          key: opt.value,
+          type: 'button',
+          'aria-pressed': value === opt.value,
+          onClick: () => onChange(opt.value),
+        },
+        opt.label,
+      ),
+    ),
+  )
 export const Loading = () => createElement('div', null, 'loading')
 export const MultiSelect = ({ value }: { value: string[] }) =>
   createElement('input', { value: value.join(','), readOnly: true })

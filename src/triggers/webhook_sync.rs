@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 use crate::config::load_project_credentials;
 use crate::crypto::decrypt_host_secret;
 use crate::github_api::{
-    extract_github_error_detail, github_request, parse_i64_value, resolve_repo_full_name,
+    extract_github_error_detail, github_request, parse_i64_value, resolve_project_runtime_token,
+    resolve_repo_full_name,
 };
 use crate::triggers::normalize_trigger_key;
 use crate::GitHubPluginState;
@@ -117,13 +118,9 @@ pub async fn sync_github_repo_hook(
     let credentials = load_project_credentials(state, project_id)
         .await
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
-    if credentials.access_token.is_empty() {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "当前项目尚未配置 GitHub Access Token，请先在项目 GitHub 设置中配置带 admin:repo_hook 权限的 Token。"
-                .to_string(),
-        ));
-    }
+    let (runtime_token, _) = resolve_project_runtime_token(state, &credentials)
+        .await
+        .map_err(|(_, msg)| (StatusCode::FORBIDDEN, msg))?;
 
     let config = body
         .get("config")
@@ -132,7 +129,7 @@ pub async fn sync_github_repo_hook(
     let repo_full_name = resolve_repo_full_name(
         state,
         &credentials.api_base_url,
-        &credentials.access_token,
+        &runtime_token,
         config,
         None,
     )
@@ -175,7 +172,7 @@ pub async fn sync_github_repo_hook(
         let _ = delete_repo_hook(
             &state.http_client,
             &credentials.api_base_url,
-            &credentials.access_token,
+            &runtime_token,
             old_repo,
             old_hook_id,
         )
@@ -190,7 +187,7 @@ pub async fn sync_github_repo_hook(
             &state.http_client,
             reqwest::Method::PATCH,
             &format!("{api_base}/repos/{repo_full_name}/hooks/{hook_id}"),
-            &credentials.access_token,
+            &runtime_token,
         )
         .json(&json!({
             "active": true,
@@ -211,7 +208,7 @@ pub async fn sync_github_repo_hook(
             &state.http_client,
             reqwest::Method::POST,
             &format!("{api_base}/repos/{repo_full_name}/hooks"),
-            &credentials.access_token,
+            &runtime_token,
         )
         .json(&hook_payload)
         .send()
@@ -272,12 +269,9 @@ pub async fn cleanup_github_repo_hook(
     let credentials = load_project_credentials(state, project_id)
         .await
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
-    if credentials.access_token.is_empty() {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "当前项目尚未配置 GitHub Access Token，无法删除远端 Webhook。".to_string(),
-        ));
-    }
+    let (runtime_token, _) = resolve_project_runtime_token(state, &credentials)
+        .await
+        .map_err(|(_, msg)| (StatusCode::FORBIDDEN, msg))?;
 
     let repo_full_name = if let Some(path) = external_state
         .and_then(|v| v.get("repository_path"))
@@ -290,7 +284,7 @@ pub async fn cleanup_github_repo_hook(
         resolve_repo_full_name(
             state,
             &credentials.api_base_url,
-            &credentials.access_token,
+            &runtime_token,
             state_val,
             None,
         )
@@ -302,7 +296,7 @@ pub async fn cleanup_github_repo_hook(
     delete_repo_hook(
         &state.http_client,
         &credentials.api_base_url,
-        &credentials.access_token,
+        &runtime_token,
         &repo_full_name,
         hook_id,
     )
@@ -322,15 +316,16 @@ pub async fn get_github_trigger_readiness(
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?,
         None => crate::config::build_credentials_from_maps(&json!({}), &json!({})),
     };
-    let has_token = credentials.has_access_token;
+    let ready = credentials.is_project_auth_ready();
     Ok(json!({
-        "ready": has_token,
-        "has_access_token": has_token,
+        "ready": ready,
+        "auth_mode": credentials.auth_mode.as_str(),
+        "has_access_token": ready,
         "base_url": credentials.base_url,
-        "message": if has_token {
+        "message": if ready {
             ""
         } else {
-            "当前项目尚未配置 GitHub Access Token，请先前往项目 GitHub 插件设置完成配置。"
+            "当前项目尚未完成 GitHub App 或 OAuth App 授权配置，请先前往项目 GitHub 插件设置完成连接。"
         }
     }))
 }

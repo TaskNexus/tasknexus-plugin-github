@@ -1,8 +1,13 @@
 mod handlers;
+mod project_connect;
 
 pub use handlers::{
     bind_account, get_login_url, get_status, internal_third_party_resolve_env,
     internal_third_party_status, list_accounts, oauth_callback, unbind_account,
+};
+pub use project_connect::{
+    OAUTH_PURPOSE_PROJECT_CONNECT, disconnect_project_oauth, exchange_and_connect_project_oauth,
+    get_project_authorize_url,
 };
 
 use axum::http::StatusCode;
@@ -247,7 +252,7 @@ pub(super) fn consume_oauth_state_token(
     Ok(verified)
 }
 
-fn compute_expires_at(token_data: &Value) -> String {
+pub(super) fn compute_expires_at(token_data: &Value) -> String {
     let Some(expires_in) = token_data
         .get("expires_in")
         .and_then(|value| value.as_i64().or_else(|| value.as_str().and_then(|t| t.parse().ok())))

@@ -1,8 +1,8 @@
 {
   "id": "github",
   "name": "GitHub 集成",
-  "version": "1.0.0",
-  "description": "提供项目级 GitHub OAuth 与 Access Token 配置、仓库下拉搜索、GitHub 仓库参数控件、个人多项目 GitHub 账号绑定与令牌刷新、工作流执行时 AUTH_GITHUB_* 环境变量注入，以及 Push / PR / Tag / Actions Workflow Run / Release 5 类工作流自动触发器与 MCP 查询工具。",
+  "version": "1.1.0",
+  "description": "纯 App 架构 GitHub 集成插件：同时支持 GitHub OAuth App（项目一键授权）与 GitHub App（RS256 JWT + Installation Token 自动续期），提供仓库下拉与参数控件、个人多项目 OAuth 绑定与 AUTH_GITHUB_* 注入、4 个工作流组件、5 类 Webhook 自动触发器及 MCP 查询工具。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-github",
   "icon": "_assets/icon.svg",
@@ -78,8 +78,8 @@
         },
         {
           "key": "github.config.manage",
-          "label_zh": "管理项目 GitHub 配置与测试令牌",
-          "label_en": "Manage project GitHub config and test token",
+          "label_zh": "管理项目 GitHub App 配置与连接测试",
+          "label_en": "Manage project GitHub App config and test connection",
           "default_role": "MAINTAINER"
         },
         {
@@ -165,7 +165,7 @@
       "code": "github_create_tag",
       "name": "创建 GitHub 标签",
       "category": "DevOps",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "description": "在指定 GitHub 仓库与分支或提交上创建 Git 标签",
       "inputs_schema": {
         "type": "object",
@@ -236,7 +236,7 @@
       "code": "github_create_pull_request",
       "name": "创建 GitHub PR",
       "category": "DevOps",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "description": "调用 GitHub REST API 创建 Pull Request 并可选指派评审人与标签",
       "inputs_schema": {
         "type": "object",
@@ -344,7 +344,7 @@
       "code": "github_trigger_workflow",
       "name": "触发 GitHub Actions",
       "category": "DevOps",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "description": "通过 workflow_dispatch 事件触发指定 GitHub Actions 工作流",
       "inputs_schema": {
         "type": "object",
@@ -412,7 +412,7 @@
       "code": "github_create_release",
       "name": "创建 GitHub Release",
       "category": "DevOps",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "description": "在指定 GitHub 仓库创建正式发布或预发布 Release",
       "inputs_schema": {
         "type": "object",

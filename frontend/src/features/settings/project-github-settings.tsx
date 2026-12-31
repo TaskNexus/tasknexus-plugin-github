@@ -1,35 +1,33 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useSearchParams } from 'react-router'
 import {
-  Badge,
-  Button,
-  Checkbox,
-  ConnectionTestBar,
+  confirm,
   errorMessage,
   Field,
   Input,
   pluginKeys,
   pluginsApi,
   SaveBar,
-  SecretField,
+  SegmentedControl,
   SettingsQueryGuard,
   SettingsSection,
   toast,
   type PluginProjectSettingsSectionProps,
 } from '@tasknexus/plugin-sdk'
+import { GITHUB_OAUTH_STATE_KEY } from '@/features/personal/github-bindings-card'
 import {
   githubApi,
   githubKeys,
+  type GitHubAppInstallation,
+  type GitHubAuthMode,
   type GitHubProjectConfig,
-  type GitHubTestTokenResult,
+  type GitHubTestConnectionResult,
 } from '@/service/github'
-import {
-  allGithubScopes,
-  DEFAULT_GITHUB_SCOPES,
-  GITHUB_SCOPE_GROUPS,
-  normalizeGithubScopes,
-} from './github-scopes'
+import { GitHubAppSection } from './github-app-section'
+import { allGithubScopes, DEFAULT_GITHUB_SCOPES, normalizeGithubScopes } from './github-scopes'
+import { OAuthAppSection } from './oauth-app-section'
 
 const DEFAULT_BASE_URL = 'https://github.com'
 
@@ -40,7 +38,9 @@ function trimTrailingSlashes(value: string): string {
 }
 
 function formFromConfig(config?: Partial<GitHubProjectConfig> | null) {
+  const mode: GitHubAuthMode = config?.auth_mode === 'github_app' ? 'github_app' : 'oauth_app'
   return {
+    auth_mode: mode,
     base_url: config?.base_url || DEFAULT_BASE_URL,
     api_base_url: config?.api_base_url ?? '',
     client_id: config?.client_id ?? '',
@@ -48,6 +48,8 @@ function formFromConfig(config?: Partial<GitHubProjectConfig> | null) {
     scopes: normalizeGithubScopes(
       config?.scopes !== undefined ? config.scopes : DEFAULT_GITHUB_SCOPES,
     ),
+    app_id: config?.app_id ?? '',
+    installation_id: config?.installation_id ?? '',
   }
 }
 
@@ -57,6 +59,9 @@ export function ProjectGitHubSettingsPanel({
 }: PluginProjectSettingsSectionProps) {
   const { t } = useTranslation('githubSettings')
   const queryClient = useQueryClient()
+  const [params, setParams] = useSearchParams()
+  const handledConnectRef = useRef(false)
+
   const configQuery = useQuery({
     queryKey: pluginKeys.projectConfig(projectId, 'github'),
     queryFn: () => pluginsApi.getProjectConfig<GitHubProjectConfig>(projectId, 'github'),
@@ -66,20 +71,33 @@ export function ProjectGitHubSettingsPanel({
   const [form, setForm] = useState(() => formFromConfig(null))
   const [baseline, setBaseline] = useState(() => formFromConfig(null))
   const [clientSecret, setClientSecret] = useState('')
-  const [accessToken, setAccessToken] = useState('')
-  const [clearAccessToken, setClearAccessToken] = useState(false)
+  const [appPrivateKey, setAppPrivateKey] = useState('')
+  const [clearAppPrivateKey, setClearAppPrivateKey] = useState(false)
+  const [installations, setInstallations] = useState<GitHubAppInstallation[]>([])
   const [testResult, setTestResult] = useState<
-    { ok: true; data: GitHubTestTokenResult } | { ok: false; message: string } | null
+    { ok: true; data: GitHubTestConnectionResult } | { ok: false; message: string } | null
   >(null)
   const [initialized, setInitialized] = useState(false)
 
   useEffect(() => {
     setInitialized(false)
     setClientSecret('')
-    setAccessToken('')
-    setClearAccessToken(false)
+    setAppPrivateKey('')
+    setClearAppPrivateKey(false)
+    setInstallations([])
     setTestResult(null)
   }, [projectId])
+
+  useEffect(() => {
+    if (params.get('github_project') !== 'connected' || handledConnectRef.current) return
+    handledConnectRef.current = true
+    toast.success(t('projectConnectedSuccess'))
+    void queryClient.invalidateQueries({ queryKey: pluginKeys.projectConfig(projectId, 'github') })
+    void queryClient.invalidateQueries({ queryKey: ['params-support'] })
+    const next = new URLSearchParams(params)
+    next.delete('github_project')
+    setParams(next, { replace: true })
+  }, [params, setParams, projectId, queryClient, t])
 
   useEffect(() => {
     if (!configQuery.data || initialized) return
@@ -93,8 +111,8 @@ export function ProjectGitHubSettingsPanel({
     initialized &&
     (JSON.stringify(form) !== JSON.stringify(baseline) ||
       clientSecret.trim().length > 0 ||
-      accessToken.trim().length > 0 ||
-      clearAccessToken)
+      appPrivateKey.trim().length > 0 ||
+      clearAppPrivateKey)
 
   useEffect(() => {
     onDirtyChange(dirty)
@@ -114,17 +132,20 @@ export function ProjectGitHubSettingsPanel({
   const saveMutation = useMutation({
     mutationFn: () => {
       const payload: GitHubProjectConfig = {
+        auth_mode: form.auth_mode,
         base_url: trimTrailingSlashes(form.base_url || DEFAULT_BASE_URL),
         api_base_url: trimTrailingSlashes(form.api_base_url),
         client_id: form.client_id.trim(),
         redirect_uri: form.redirect_uri.trim(),
         scopes: form.scopes.join(' '),
         client_secret: clientSecret.trim() || configQuery.data?.config?.client_secret || '',
+        app_id: form.app_id.trim(),
+        installation_id: form.installation_id.trim(),
       }
-      if (clearAccessToken) {
-        payload.clear_access_token = true
-      } else if (accessToken.trim()) {
-        payload.access_token = accessToken.trim()
+      if (clearAppPrivateKey) {
+        payload.clear_app_private_key = true
+      } else if (appPrivateKey.trim()) {
+        payload.app_private_key = appPrivateKey.trim()
       }
       return pluginsApi.updateProjectConfig<GitHubProjectConfig>(projectId, 'github', payload)
     },
@@ -134,8 +155,8 @@ export function ProjectGitHubSettingsPanel({
       void queryClient.invalidateQueries({ queryKey: githubKeys.all })
       void queryClient.invalidateQueries({ queryKey: ['params-support'] })
       setClientSecret('')
-      setAccessToken('')
-      setClearAccessToken(false)
+      setAppPrivateKey('')
+      setClearAppPrivateKey(false)
       setForm(next)
       setBaseline(next)
       toast.success(t('saved'))
@@ -145,34 +166,89 @@ export function ProjectGitHubSettingsPanel({
     },
   })
 
-  const testTokenMutation = useMutation({
+  const authorizeMutation = useMutation({
+    mutationFn: () => githubApi.projectAuthorizeUrl(projectId),
+    onSuccess: (data) => {
+      if (data.state) sessionStorage.setItem(GITHUB_OAUTH_STATE_KEY, data.state)
+      window.location.href = data.authorize_url
+    },
+    onError: (error) => {
+      toast.error(errorMessage(error))
+    },
+  })
+
+  const disconnectMutation = useMutation({
+    mutationFn: () => githubApi.disconnectProjectOAuth(projectId),
+    onSuccess: () => {
+      setTestResult(null)
+      void queryClient.invalidateQueries({
+        queryKey: pluginKeys.projectConfig(projectId, 'github'),
+      })
+      void queryClient.invalidateQueries({ queryKey: ['params-support'] })
+      toast.success(t('projectDisconnectedSuccess'))
+    },
+    onError: (error) => {
+      toast.error(errorMessage(error))
+    },
+  })
+
+  const detectInstallationsMutation = useMutation({
     mutationFn: () =>
-      githubApi.testToken(projectId, {
+      githubApi.listAppInstallations(projectId, {
         base_url: trimTrailingSlashes(form.base_url || DEFAULT_BASE_URL),
         api_base_url: trimTrailingSlashes(form.api_base_url),
-        access_token: clearAccessToken ? '' : accessToken.trim(),
+        app_id: form.app_id.trim(),
+        app_private_key: clearAppPrivateKey ? '' : appPrivateKey.trim(),
+      }),
+    onSuccess: (items) => {
+      setInstallations(items)
+      if (items.length === 0) {
+        toast.error(t('detectInstallationsEmpty'))
+      } else if (items.length === 1 && !form.installation_id.trim()) {
+        update({ installation_id: items[0].id })
+      }
+    },
+    onError: (error) => {
+      toast.error(errorMessage(error))
+    },
+  })
+
+  const testConnectionMutation = useMutation({
+    mutationFn: () =>
+      githubApi.testConnection(projectId, {
+        auth_mode: form.auth_mode,
+        base_url: trimTrailingSlashes(form.base_url || DEFAULT_BASE_URL),
+        api_base_url: trimTrailingSlashes(form.api_base_url),
+        app_id: form.app_id.trim(),
+        installation_id: form.installation_id.trim(),
+        app_private_key: clearAppPrivateKey ? '' : appPrivateKey.trim(),
       }),
     onSuccess: (data) => {
       setTestResult({ ok: true, data })
     },
     onError: (error) => {
-      setTestResult({ ok: false, message: errorMessage(error, t('testTokenFailedTitle')) })
+      setTestResult({ ok: false, message: errorMessage(error, t('testFailedTitle')) })
     },
   })
 
-  const savedConfig = configQuery.data?.config
-  const maskedSecret = savedConfig?.client_secret ?? ''
-  const maskedAccessToken = savedConfig?.access_token ?? ''
-  const hasSavedAccessToken = Boolean(savedConfig?.has_access_token || maskedAccessToken)
-  const canTestToken = Boolean(accessToken.trim() || (hasSavedAccessToken && !clearAccessToken))
+  const handleDisconnect = async () => {
+    const ok = await confirm({
+      title: t('disconnectConfirmTitle'),
+      description: t('disconnectConfirmDesc'),
+      confirmText: t('disconnectConnect'),
+    })
+    if (ok) disconnectMutation.mutate()
+  }
 
   const handleReset = () => {
     setForm(baseline)
     setClientSecret('')
-    setAccessToken('')
-    setClearAccessToken(false)
+    setAppPrivateKey('')
+    setClearAppPrivateKey(false)
     setTestResult(null)
   }
+
+  const savedConfig = configQuery.data?.config
 
   return (
     <SettingsQueryGuard
@@ -183,165 +259,109 @@ export function ProjectGitHubSettingsPanel({
       onRetry={() => void configQuery.refetch()}
     >
       <div className="flex flex-col gap-5">
-        <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-2">
-          <SettingsSection
-            icon="icon-[ri--github-line]"
-            iconTone="accent"
-            title={t('instanceTitle')}
-            description={t('instanceDescription')}
-          >
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <Field label="GitHub Base URL" hint={t('baseUrlHint')}>
-                <Input
-                  value={form.base_url}
-                  placeholder={DEFAULT_BASE_URL}
-                  onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
-                    setTestResult(null)
-                    update({ base_url: event.target.value })
-                  }}
-                />
-              </Field>
-              <Field label={t('apiBaseUrlLabel')} hint={t('apiBaseUrlHint')}>
-                <Input
-                  value={form.api_base_url}
-                  placeholder="https://api.github.com"
-                  onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
-                    setTestResult(null)
-                    update({ api_base_url: event.target.value })
-                  }}
-                />
-              </Field>
-            </div>
+        <SettingsSection
+          icon="icon-[ri--github-line]"
+          iconTone="accent"
+          title={t('modeTitle')}
+          description={t('modeDescription')}
+        >
+          <SegmentedControl<GitHubAuthMode>
+            value={form.auth_mode}
+            options={[
+              { value: 'oauth_app', label: t('modeOAuthApp') },
+              { value: 'github_app', label: t('modeGitHubApp') },
+            ]}
+            onChange={(nextMode: GitHubAuthMode) => {
+              setTestResult(null)
+              update({ auth_mode: nextMode })
+            }}
+          />
 
-            <SecretField
-              label={t('accessTokenLabel')}
-              value={accessToken}
-              masked={clearAccessToken ? '' : maskedAccessToken}
-              configured={!clearAccessToken && hasSavedAccessToken}
-              hint={clearAccessToken ? t('accessTokenClearedHint') : undefined}
-              placeholder={
-                clearAccessToken || !hasSavedAccessToken ? t('accessTokenPlaceholder') : undefined
-              }
-              clearLabel={t('clearAccessToken')}
-              onClear={
-                hasSavedAccessToken && !clearAccessToken
-                  ? () => {
-                      setAccessToken('')
-                      setClearAccessToken(true)
-                      setTestResult(null)
-                    }
-                  : undefined
-              }
-              onChange={(value: string) => {
-                setAccessToken(value)
-                if (clearAccessToken) setClearAccessToken(false)
-                setTestResult(null)
-              }}
-            />
-
-            <ConnectionTestBar
-              status={testResult ? (testResult.ok ? 'success' : 'error') : 'idle'}
-              title={
-                testResult
-                  ? testResult.ok
-                    ? t('testTokenSuccessTitle')
-                    : t('testTokenFailedTitle')
-                  : t('testTokenIdleTitle')
-              }
-              description={
-                testResult
-                  ? testResult.ok
-                    ? t('testTokenSuccessDetail', {
-                        baseUrl: testResult.data.base_url,
-                        count: testResult.data.repository_count,
-                        user: testResult.data.username
-                          ? t('testTokenUserSuffix', { username: testResult.data.username })
-                          : '',
-                      })
-                    : testResult.message
-                  : t('testTokenIdleDescription')
-              }
-              badge={
-                testResult?.ok
-                  ? t('testTokenRepoBadge', { count: testResult.data.repository_count })
-                  : undefined
-              }
-              actionLabel={t('testToken')}
-              loading={testTokenMutation.isPending}
-              disabled={!canTestToken}
-              onTest={() => testTokenMutation.mutate()}
-            />
-          </SettingsSection>
-
-          <SettingsSection
-            icon="icon-[ri--shield-keyhole-line]"
-            iconTone="neutral"
-            title={t('oauthTitle')}
-            description={t('oauthDescription')}
-            badge={
-              <Badge size="small" tone={savedConfig?.configured ? 'green' : 'gray'}>
-                {savedConfig?.configured
-                  ? t('oauthStatusConfigured')
-                  : t('oauthStatusIncomplete')}
-              </Badge>
-            }
-          >
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <Field label={t('clientIdLabel')}>
-                <Input
-                  value={form.client_id}
-                  placeholder={t('clientIdPlaceholder')}
-                  onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                    update({ client_id: event.target.value })
-                  }
-                />
-              </Field>
-              <SecretField
-                label={t('clientSecretLabel')}
-                value={clientSecret}
-                masked={maskedSecret}
-                configured={Boolean(savedConfig?.has_client_secret || maskedSecret)}
-                placeholder={t('clientSecretPlaceholder')}
-                onChange={setClientSecret}
-              />
-            </div>
-
-            <Field
-              label={t('redirectUriLabel')}
-              hint={t('redirectUriHint')}
-              action={
-                <Button
-                  size="small"
-                  variant="ghost-accent"
-                  onClick={() => update({ redirect_uri: defaultRedirectUri() })}
-                >
-                  {t('reset')}
-                </Button>
-              }
-            >
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <Field label="GitHub Base URL" hint={t('baseUrlHint')}>
               <Input
-                value={form.redirect_uri}
-                placeholder={defaultRedirectUri()}
-                onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                  update({ redirect_uri: event.target.value })
-                }
+                value={form.base_url}
+                placeholder={DEFAULT_BASE_URL}
+                onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
+                  setTestResult(null)
+                  update({ base_url: event.target.value })
+                }}
               />
             </Field>
-
-            <Field label={t('scopesLabel')} hint={t('scopesHint')}>
-              <div className="grid grid-cols-1 gap-2 rounded-lg border-[0.5px] border-divider-subtle bg-background-section/40 p-3 sm:grid-cols-2">
-                {GITHUB_SCOPE_GROUPS.flatMap((group) => group.scopes).map((scopeItem) => (
-                  <Checkbox
-                    key={scopeItem.value}
-                    checked={form.scopes.includes(scopeItem.value)}
-                    label={`${scopeItem.value} — ${scopeItem.description}`}
-                    onChange={(checked: boolean) => toggleScope(scopeItem.value, checked)}
-                  />
-                ))}
-              </div>
+            <Field label={t('apiBaseUrlLabel')} hint={t('apiBaseUrlHint')}>
+              <Input
+                value={form.api_base_url}
+                placeholder="https://api.github.com"
+                onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
+                  setTestResult(null)
+                  update({ api_base_url: event.target.value })
+                }}
+              />
             </Field>
-          </SettingsSection>
-        </div>
+          </div>
+        </SettingsSection>
+
+        {form.auth_mode === 'oauth_app' ? (
+          <OAuthAppSection
+            clientId={form.client_id}
+            clientSecret={clientSecret}
+            redirectUri={form.redirect_uri}
+            scopes={form.scopes}
+            savedConfig={savedConfig}
+            dirty={dirty}
+            authorizing={authorizeMutation.isPending}
+            disconnecting={disconnectMutation.isPending}
+            testing={testConnectionMutation.isPending}
+            testResult={testResult}
+            defaultRedirectUri={defaultRedirectUri()}
+            onClientIdChange={(value) => update({ client_id: value })}
+            onClientSecretChange={setClientSecret}
+            onRedirectUriChange={(value) => update({ redirect_uri: value })}
+            onToggleScope={toggleScope}
+            onAuthorize={() => authorizeMutation.mutate()}
+            onDisconnect={() => void handleDisconnect()}
+            onTestConnection={() => testConnectionMutation.mutate()}
+          />
+        ) : (
+          <GitHubAppSection
+            appId={form.app_id}
+            installationId={form.installation_id}
+            privateKey={appPrivateKey}
+            clearPrivateKey={clearAppPrivateKey}
+            clientId={form.client_id}
+            clientSecret={clientSecret}
+            redirectUri={form.redirect_uri}
+            savedConfig={savedConfig}
+            installations={installations}
+            detecting={detectInstallationsMutation.isPending}
+            testing={testConnectionMutation.isPending}
+            testResult={testResult}
+            defaultRedirectUri={defaultRedirectUri()}
+            onAppIdChange={(value) => {
+              setTestResult(null)
+              update({ app_id: value })
+            }}
+            onInstallationIdChange={(value) => {
+              setTestResult(null)
+              update({ installation_id: value })
+            }}
+            onPrivateKeyChange={(value) => {
+              setAppPrivateKey(value)
+              if (clearAppPrivateKey) setClearAppPrivateKey(false)
+              setTestResult(null)
+            }}
+            onClearPrivateKey={() => {
+              setAppPrivateKey('')
+              setClearAppPrivateKey(true)
+              setTestResult(null)
+            }}
+            onDetectInstallations={() => detectInstallationsMutation.mutate()}
+            onTestConnection={() => testConnectionMutation.mutate()}
+            onClientIdChange={(value) => update({ client_id: value })}
+            onClientSecretChange={setClientSecret}
+            onRedirectUriChange={(value) => update({ redirect_uri: value })}
+          />
+        )}
 
         <SaveBar
           dirty={dirty}

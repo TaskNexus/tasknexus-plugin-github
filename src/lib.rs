@@ -2,6 +2,7 @@ pub mod components;
 pub mod config;
 pub mod crypto;
 pub mod github_api;
+pub mod github_app;
 pub mod mcp;
 pub mod oauth;
 pub mod repositories;
@@ -28,20 +29,22 @@ use tower_http::cors::CorsLayer;
 use tower_http::normalize_path::{NormalizePath, NormalizePathLayer};
 
 pub use crate::config::{
-    DEFAULT_API_BASE_URL, DEFAULT_BASE_URL, DEFAULT_GITHUB_SCOPES, GitHubProjectCredentials,
-    PLUGIN_ID, build_credentials_from_maps, default_github_project_config,
-    derive_github_api_base_url, is_github_credentials_complete, is_same_github_host,
+    AUTH_MODE_GITHUB_APP, AUTH_MODE_OAUTH_APP, DEFAULT_API_BASE_URL, DEFAULT_BASE_URL,
+    DEFAULT_GITHUB_SCOPES, GitHubAuthMode, GitHubProjectCredentials, PLUGIN_ID,
+    build_credentials_from_maps, default_github_project_config, derive_github_api_base_url,
+    is_github_app_complete, is_github_credentials_complete, is_same_github_host,
     load_global_credentials, load_project_credentials, normalize_github_base_url,
     normalize_github_project_config, serialize_config_with_secrets, validate_and_split_config,
 };
 pub use crate::crypto::{
     SignedOAuthState, compute_hmac_sha256_hex, constant_time_equal, create_signed_oauth_state,
-    decrypt_host_secret, decrypt_oauth_token, encrypt_host_secret, encrypt_oauth_token,
-    fernet_decrypt_with_key, fernet_encrypt_with_key, mask_secret, parse_fernet_key,
-    verify_signed_oauth_state,
+    create_signed_oauth_state_with_purpose, decrypt_host_secret, decrypt_oauth_token,
+    encrypt_host_secret, encrypt_oauth_token, fernet_decrypt_with_key, fernet_encrypt_with_key,
+    mask_secret, parse_fernet_key, verify_signed_oauth_state,
 };
 
 use crate::github_api::error_response;
+use crate::github_app::CachedInstallationToken;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProjectRole {
@@ -99,6 +102,8 @@ pub struct GitHubPluginState {
     pub host_url: String,
     pub data_dir: Option<PathBuf>,
     pub identities: DashMap<(i64, i64), IdentityRow>,
+    pub project_configs: DashMap<i64, (Value, Value)>,
+    pub installation_token_cache: DashMap<(String, String, String), CachedInstallationToken>,
     pub consumed_oauth_nonces: DashMap<String, i64>,
     pub oauth_encryption_key: Option<String>,
     pub oauth_state_secret: String,
@@ -148,6 +153,8 @@ impl GitHubPluginState {
             host_url: host_url.trim_end_matches('/').to_string(),
             data_dir,
             identities: DashMap::new(),
+            project_configs: DashMap::new(),
+            installation_token_cache: DashMap::new(),
             consumed_oauth_nonces: DashMap::new(),
             oauth_encryption_key,
             oauth_state_secret,
@@ -244,8 +251,24 @@ pub fn build_router(state: Arc<GitHubPluginState>) -> Router {
         .route("/api/auth/github/unbind", post(oauth::unbind_account))
         .route("/api/github/oauth/callback", get(oauth::oauth_callback))
         .route(
+            "/api/github/projects/{project_id}/test-connection",
+            post(repositories::test_connection),
+        )
+        .route(
             "/api/github/projects/{project_id}/test-token",
-            post(repositories::test_token),
+            post(repositories::test_connection),
+        )
+        .route(
+            "/api/github/projects/{project_id}/app/installations",
+            post(repositories::list_app_installations_handler),
+        )
+        .route(
+            "/api/github/projects/{project_id}/oauth/authorize-url",
+            get(oauth::get_project_authorize_url),
+        )
+        .route(
+            "/api/github/projects/{project_id}/oauth/disconnect",
+            post(oauth::disconnect_project_oauth),
         )
         .route(
             "/api/github/projects/{project_id}/status",
@@ -312,6 +335,10 @@ async fn internal_config_validate_and_split(
     }
 }
 
-async fn internal_config_after_save(Json(_body): Json<Value>) -> Response {
+async fn internal_config_after_save(
+    State(state): State<Arc<GitHubPluginState>>,
+    Json(_body): Json<Value>,
+) -> Response {
+    state.installation_token_cache.clear();
     Json(json!({ "ok": true })).into_response()
 }

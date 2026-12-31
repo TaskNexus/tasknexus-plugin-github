@@ -6,10 +6,17 @@ use sqlx::{PgPool, Row};
 use url::Url;
 
 use crate::config::{
-    derive_github_api_base_url, load_global_credentials, load_project_credentials,
-    normalize_github_base_url,
+    GitHubAuthMode, GitHubProjectCredentials, derive_github_api_base_url, load_global_credentials,
+    load_project_credentials, normalize_github_base_url,
 };
+use crate::github_app::get_installation_access_token;
 use crate::{CallerContext, GitHubPluginState, ProjectRole};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHubAuthKind {
+    OAuthUserToken,
+    AppInstallationToken,
+}
 
 pub const GITHUB_API_VERSION: &str = "2022-11-28";
 pub const GITHUB_USER_AGENT: &str = "TaskNexus-Plugin-GitHub";
@@ -353,11 +360,50 @@ pub async fn fetch_repo_full_name_by_id(
     Ok(full_name)
 }
 
+pub async fn resolve_project_runtime_token(
+    state: &GitHubPluginState,
+    credentials: &GitHubProjectCredentials,
+) -> Result<(String, GitHubAuthKind), (StatusCode, String)> {
+    match credentials.auth_mode {
+        GitHubAuthMode::GitHubApp => {
+            if !credentials.github_app_configured {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "当前项目 GitHub App 配置不完整，请先填写 App ID、Installation ID 与 Private Key。"
+                        .to_string(),
+                ));
+            }
+            let token = get_installation_access_token(
+                state,
+                &credentials.api_base_url,
+                &credentials.app_id,
+                &credentials.installation_id,
+                &credentials.app_private_key,
+            )
+            .await?;
+            Ok((token, GitHubAuthKind::AppInstallationToken))
+        }
+        GitHubAuthMode::OAuthApp => {
+            if credentials.project_oauth_token.is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "当前项目尚未通过 GitHub OAuth App 授权连接，请先在项目 GitHub 设置中点击「授权连接 GitHub」。"
+                        .to_string(),
+                ));
+            }
+            Ok((
+                credentials.project_oauth_token.clone(),
+                GitHubAuthKind::OAuthUserToken,
+            ))
+        }
+    }
+}
+
 pub async fn resolve_github_credentials_with_context(
     state: &GitHubPluginState,
     inputs: &Value,
     context: Option<&Value>,
-) -> Result<(String, String, String), String> {
+) -> Result<(String, String, String, GitHubAuthKind), (StatusCode, String)> {
     let explicit_base = inputs
         .get("base_url")
         .or_else(|| inputs.get("github_url"))
@@ -378,39 +424,54 @@ pub async fn resolve_github_credentials_with_context(
 
     let mut base_url = explicit_base.map(|v| normalize_github_base_url(Some(v)));
     let mut api_base_url = explicit_api_base.map(|v| v.trim_end_matches('/').to_string());
-    let mut token = explicit_token.map(str::to_string);
+    if let Some(raw_token) = explicit_token {
+        let final_base = normalize_github_base_url(base_url.as_deref());
+        let final_api = derive_github_api_base_url(&final_base, api_base_url.as_deref());
+        return Ok((
+            final_base,
+            final_api,
+            raw_token.to_string(),
+            GitHubAuthKind::OAuthUserToken,
+        ));
+    }
 
-    if (base_url.is_none() || token.is_none())
-        && let Some(project_id) = extract_project_id_with_context(inputs, context)
-    {
-        let creds = load_project_credentials(state, project_id).await?;
+    if let Some(project_id) = extract_project_id_with_context(inputs, context) {
+        let creds = load_project_credentials(state, project_id)
+            .await
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
         if base_url.is_none() {
-            base_url = Some(creds.base_url);
+            base_url = Some(creds.base_url.clone());
         }
         if api_base_url.is_none() {
-            api_base_url = Some(creds.api_base_url);
+            api_base_url = Some(creds.api_base_url.clone());
         }
-        if token.is_none() && !creds.access_token.is_empty() {
-            token = Some(creds.access_token);
+        if creds.is_project_auth_ready() {
+            let (token, auth_kind) = resolve_project_runtime_token(state, &creds).await?;
+            let final_base = normalize_github_base_url(base_url.as_deref());
+            let final_api = derive_github_api_base_url(&final_base, api_base_url.as_deref());
+            return Ok((final_base, final_api, token, auth_kind));
         }
     }
 
-    if token.is_none() {
-        let global_creds = load_global_credentials(state).await?;
-        if base_url.is_none() {
-            base_url = Some(global_creds.base_url);
-        }
-        if api_base_url.is_none() {
-            api_base_url = Some(global_creds.api_base_url);
-        }
-        if !global_creds.access_token.is_empty() {
-            token = Some(global_creds.access_token);
-        }
+    let global_creds = load_global_credentials(state)
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    if base_url.is_none() {
+        base_url = Some(global_creds.base_url.clone());
+    }
+    if api_base_url.is_none() {
+        api_base_url = Some(global_creds.api_base_url.clone());
+    }
+    if global_creds.is_project_auth_ready() {
+        let (token, auth_kind) = resolve_project_runtime_token(state, &global_creds).await?;
+        let final_base = normalize_github_base_url(base_url.as_deref());
+        let final_api = derive_github_api_base_url(&final_base, api_base_url.as_deref());
+        return Ok((final_base, final_api, token, auth_kind));
     }
 
     let final_base = normalize_github_base_url(base_url.as_deref());
-    let final_api_base = derive_github_api_base_url(&final_base, api_base_url.as_deref());
-    Ok((final_base, final_api_base, token.unwrap_or_default()))
+    let final_api = derive_github_api_base_url(&final_base, api_base_url.as_deref());
+    Ok((final_base, final_api, String::new(), GitHubAuthKind::OAuthUserToken))
 }
 
 pub async fn resolve_repository_default_branch(

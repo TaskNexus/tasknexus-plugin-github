@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::Row;
 
-use crate::config::{PLUGIN_ID, load_project_credentials};
+use crate::config::{GitHubAuthMode, PLUGIN_ID, load_project_credentials};
 use crate::crypto::create_signed_oauth_state;
 use crate::github_api::{
     caller_user_id_optional, error_response, form_encode_component, list_accessible_projects,
@@ -17,11 +17,11 @@ use crate::github_api::{
     require_project_access,
 };
 use crate::oauth::{
-    BindPayload, OAuthCallbackQuery, ProjectQuery, STATE_TTL_SECONDS, UNBOUND_ACCOUNT_MESSAGE,
-    UNCONFIGURED_OAUTH_MESSAGE, UnbindPayload, build_auth_environment_map,
-    consume_oauth_state_token, exchange_and_bind_github_account, load_user_identity,
-    parse_project_id_from_scope, project_identity_scope, resolve_user_github_access_token,
-    serialize_github_binding,
+    BindPayload, OAUTH_PURPOSE_PROJECT_CONNECT, OAuthCallbackQuery, ProjectQuery,
+    STATE_TTL_SECONDS, UNBOUND_ACCOUNT_MESSAGE, UNCONFIGURED_OAUTH_MESSAGE, UnbindPayload,
+    build_auth_environment_map, consume_oauth_state_token, exchange_and_bind_github_account,
+    exchange_and_connect_project_oauth, load_user_identity, parse_project_id_from_scope,
+    project_identity_scope, resolve_user_github_access_token, serialize_github_binding,
 };
 use crate::{CallerContext, GitHubPluginState, IdentityRow, ProjectRole};
 
@@ -295,7 +295,7 @@ pub async fn get_login_url(
         form_encode_component(&credentials.redirect_uri),
         form_encode_component(&state_token)
     );
-    if !credentials.scopes.is_empty() {
+    if credentials.auth_mode == GitHubAuthMode::OAuthApp && !credentials.scopes.is_empty() {
         authorize_url.push_str(&format!("&scope={}", form_encode_component(&credentials.scopes)));
     }
     Json(json!({
@@ -357,8 +357,13 @@ pub async fn bind_account(
         Ok(parsed) => parsed,
         Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
     };
-    match exchange_and_bind_github_account(&state, &caller, verified_state.project_id, code).await {
-        Ok(result) => Json(result).into_response(),
+    let result = if verified_state.purpose == OAUTH_PURPOSE_PROJECT_CONNECT {
+        exchange_and_connect_project_oauth(&state, &caller, verified_state.project_id, code).await
+    } else {
+        exchange_and_bind_github_account(&state, &caller, verified_state.project_id, code).await
+    };
+    match result {
+        Ok(data) => Json(data).into_response(),
         Err((status, message)) => error_response(status, message),
     }
 }
@@ -402,8 +407,13 @@ pub async fn oauth_callback(
         username: percent_decode_header_value(raw_username),
         role: percent_decode_header_value(raw_role).to_ascii_uppercase(),
     };
-    match exchange_and_bind_github_account(&state, &caller, verified_state.project_id, code).await {
-        Ok(result) => Json(result).into_response(),
+    let result = if verified_state.purpose == OAUTH_PURPOSE_PROJECT_CONNECT {
+        exchange_and_connect_project_oauth(&state, &caller, verified_state.project_id, code).await
+    } else {
+        exchange_and_bind_github_account(&state, &caller, verified_state.project_id, code).await
+    };
+    match result {
+        Ok(data) => Json(data).into_response(),
         Err((status, message)) => error_response(status, message),
     }
 }

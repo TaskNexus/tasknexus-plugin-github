@@ -1,3 +1,5 @@
+mod connection;
+
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
@@ -7,27 +9,20 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::config::{
-    PLUGIN_ID, derive_github_api_base_url, load_project_credentials, normalize_github_base_url,
-};
+use crate::config::{PLUGIN_ID, load_project_credentials};
 use crate::github_api::{
-    caller_user_id_optional, error_response, extract_github_error_detail, github_request,
-    parse_i64_value, require_authenticated_caller, require_project_access,
-    resolve_github_credentials_with_context, resolve_repo_full_name,
+    GitHubAuthKind, caller_user_id_optional, error_response, extract_github_error_detail,
+    github_request, parse_i64_value, require_authenticated_caller, require_project_access,
+    resolve_github_credentials_with_context, resolve_project_runtime_token, resolve_repo_full_name,
     resolve_repository_default_branch,
 };
 use crate::oauth::{build_auth_environment_map, resolve_user_github_access_token};
 use crate::{GitHubPluginState, ProjectRole};
 
-#[derive(Deserialize)]
-pub struct TestTokenPayload {
-    #[serde(default)]
-    pub base_url: Option<String>,
-    #[serde(default)]
-    pub api_base_url: Option<String>,
-    #[serde(default)]
-    pub access_token: Option<String>,
-}
+pub use connection::{
+    ListInstallationsPayload, TestConnectionPayload, list_app_installations_handler,
+    project_status, test_connection,
+};
 
 #[derive(Deserialize)]
 pub struct RepoListQuery {
@@ -86,6 +81,7 @@ pub async fn fetch_github_repositories(
     state: &GitHubPluginState,
     api_base_url: &str,
     token: &str,
+    auth_kind: GitHubAuthKind,
     search: &str,
     page: u32,
     per_page: u32,
@@ -94,7 +90,7 @@ pub async fn fetch_github_repositories(
     if trimmed_token.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
-            "当前项目尚未配置 GitHub Access Token，请先在项目 GitHub 设置中完成配置。".to_string(),
+            "当前项目尚未完成 GitHub App 或 OAuth App 授权配置。".to_string(),
         ));
     }
     let clean_page = page.max(1);
@@ -102,44 +98,48 @@ pub async fn fetch_github_repositories(
     let trimmed_search = search.trim();
     let base = api_base_url.trim_end_matches('/');
 
-    let response = if !trimmed_search.is_empty() {
-        github_request(
-            &state.http_client,
-            reqwest::Method::GET,
-            &format!("{base}/user/repos"),
-            trimmed_token,
-        )
-        .query(&[
-            ("affiliation", "owner,collaborator,organization_member"),
-            ("sort", "updated"),
-            ("direction", "desc"),
-            ("page", "1"),
-            ("per_page", "100"),
-        ])
-        .send()
-        .await
-    } else {
-        github_request(
-            &state.http_client,
-            reqwest::Method::GET,
-            &format!("{base}/user/repos"),
-            trimmed_token,
-        )
-        .query(&[
-            ("affiliation", "owner,collaborator,organization_member"),
-            ("sort", "updated"),
-            ("direction", "desc"),
-            ("page", &clean_page.to_string()),
-            ("per_page", &clean_per_page.to_string()),
-        ])
-        .send()
-        .await
+    let response = match auth_kind {
+        GitHubAuthKind::AppInstallationToken => {
+            let query_page = if trimmed_search.is_empty() { clean_page } else { 1 };
+            let query_per_page = if trimmed_search.is_empty() { clean_per_page } else { 100 };
+            github_request(
+                &state.http_client,
+                reqwest::Method::GET,
+                &format!("{base}/installation/repositories"),
+                trimmed_token,
+            )
+            .query(&[
+                ("page", &query_page.to_string()),
+                ("per_page", &query_per_page.to_string()),
+            ])
+            .send()
+            .await
+        }
+        GitHubAuthKind::OAuthUserToken => {
+            let query_page = if trimmed_search.is_empty() { clean_page } else { 1 };
+            let query_per_page = if trimmed_search.is_empty() { clean_per_page } else { 100 };
+            github_request(
+                &state.http_client,
+                reqwest::Method::GET,
+                &format!("{base}/user/repos"),
+                trimmed_token,
+            )
+            .query(&[
+                ("affiliation", "owner,collaborator,organization_member"),
+                ("sort", "updated"),
+                ("direction", "desc"),
+                ("page", &query_page.to_string()),
+                ("per_page", &query_per_page.to_string()),
+            ])
+            .send()
+            .await
+        }
     }
     .map_err(|error| (StatusCode::BAD_GATEWAY, format!("连接 GitHub 获取仓库列表失败：{error}")))?;
 
     let status = response.status();
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-        return Err((StatusCode::BAD_REQUEST, "GitHub Access Token 无效或缺少仓库读取权限。".to_string()));
+        return Err((StatusCode::BAD_REQUEST, "GitHub 应用授权无效或缺少仓库读取权限。".to_string()));
     }
     if !status.is_success() {
         let detail = extract_github_error_detail(&response.text().await.unwrap_or_default());
@@ -152,10 +152,15 @@ pub async fn fetch_github_repositories(
         .json()
         .await
         .map_err(|error| (StatusCode::BAD_GATEWAY, format!("解析 GitHub 仓库列表失败：{error}")))?;
-    let mut items: Vec<Value> = parsed
-        .as_array()
-        .map(|list| list.iter().map(normalize_repository_item).collect())
-        .unwrap_or_default();
+    let raw_list = match auth_kind {
+        GitHubAuthKind::AppInstallationToken => parsed
+            .get("repositories")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        GitHubAuthKind::OAuthUserToken => parsed.as_array().cloned().unwrap_or_default(),
+    };
+    let mut items: Vec<Value> = raw_list.iter().map(normalize_repository_item).collect();
 
     if !trimmed_search.is_empty() {
         let needle = trimmed_search.to_ascii_lowercase();
@@ -206,7 +211,7 @@ pub async fn fetch_github_branches(
         .map_err(|error| (StatusCode::BAD_GATEWAY, format!("连接 GitHub 获取分支列表失败：{error}")))?;
     let status = response.status();
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-        return Err((StatusCode::FORBIDDEN, "GitHub 令牌无效或无权限读取目标仓库分支。".to_string()));
+        return Err((StatusCode::FORBIDDEN, "GitHub 应用授权无效或无权限读取目标仓库分支。".to_string()));
     }
     if status == StatusCode::NOT_FOUND {
         return Err((StatusCode::NOT_FOUND, format!("目标 GitHub 仓库不存在：{full_name}")));
@@ -234,10 +239,7 @@ pub async fn fetch_github_branches(
             continue;
         }
         let is_default = name == default_branch;
-        let sha = entry
-            .pointer("/commit/sha")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let sha = entry.pointer("/commit/sha").and_then(Value::as_str).unwrap_or("");
         items.push(json!({
             "name": name,
             "is_default": is_default,
@@ -261,121 +263,6 @@ pub async fn fetch_github_branches(
     Ok((items, branches))
 }
 
-pub async fn test_token(
-    State(state): State<Arc<GitHubPluginState>>,
-    headers: HeaderMap,
-    Path(project_id): Path<i64>,
-    Json(payload): Json<TestTokenPayload>,
-) -> Response {
-    let caller = match require_authenticated_caller(&headers) {
-        Ok(context) => context,
-        Err((status, message)) => return error_response(status, message),
-    };
-    if let Err((status, message)) =
-        require_project_access(&state, &caller, project_id, ProjectRole::Maintainer).await
-    {
-        return error_response(status, message);
-    }
-    let stored = match load_project_credentials(&state, project_id).await {
-        Ok(loaded) => loaded,
-        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
-    };
-    let base_url = normalize_github_base_url(
-        payload
-            .base_url
-            .as_deref()
-            .filter(|v| !v.trim().is_empty())
-            .or(Some(stored.base_url.as_str())),
-    );
-    let api_base_url = derive_github_api_base_url(
-        &base_url,
-        payload
-            .api_base_url
-            .as_deref()
-            .filter(|v| !v.trim().is_empty())
-            .or(Some(stored.api_base_url.as_str())),
-    );
-    let candidate_token = payload
-        .access_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty() && !v.ends_with("***"))
-        .map(str::to_string)
-        .unwrap_or(stored.access_token);
-    if candidate_token.is_empty() {
-        return error_response(StatusCode::BAD_REQUEST, "请先填写 GitHub Access Token 再执行测试。");
-    }
-
-    let user_resp = match github_request(
-        &state.http_client,
-        reqwest::Method::GET,
-        &format!("{}/user", api_base_url.trim_end_matches('/')),
-        &candidate_token,
-    )
-    .send()
-    .await
-    {
-        Ok(resp) => resp,
-        Err(error) => return error_response(StatusCode::BAD_GATEWAY, format!("连接 GitHub 失败：{error}")),
-    };
-    if !user_resp.status().is_success() {
-        let code = user_resp.status().as_u16();
-        let detail = extract_github_error_detail(&user_resp.text().await.unwrap_or_default());
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            format!("GitHub 令牌验证失败（HTTP {code}）：{detail}"),
-        );
-    }
-    let user_data: Value = user_resp.json().await.unwrap_or_else(|_| json!({}));
-    let username = user_data
-        .get("login")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-
-    let repos = match fetch_github_repositories(&state, &api_base_url, &candidate_token, "", 1, 100).await {
-        Ok(list) => list,
-        Err((status, message)) => return error_response(status, message),
-    };
-    Json(json!({
-        "ok": true,
-        "base_url": base_url,
-        "api_base_url": api_base_url,
-        "repository_count": repos.len(),
-        "username": username
-    }))
-    .into_response()
-}
-
-pub async fn project_status(
-    State(state): State<Arc<GitHubPluginState>>,
-    headers: HeaderMap,
-    Path(project_id): Path<i64>,
-) -> Response {
-    let caller = match require_authenticated_caller(&headers) {
-        Ok(context) => context,
-        Err((status, message)) => return error_response(status, message),
-    };
-    if let Err((status, message)) =
-        require_project_access(&state, &caller, project_id, ProjectRole::Reporter).await
-    {
-        return error_response(status, message);
-    }
-    let credentials = match load_project_credentials(&state, project_id).await {
-        Ok(loaded) => loaded,
-        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
-    };
-    Json(json!({
-        "project_id": project_id,
-        "base_url": credentials.base_url,
-        "api_base_url": credentials.api_base_url,
-        "configured": credentials.configured,
-        "has_access_token": credentials.has_access_token,
-        "has_webhook_secret": credentials.has_webhook_secret
-    }))
-    .into_response()
-}
-
 pub async fn list_project_repositories(
     State(state): State<Arc<GitHubPluginState>>,
     headers: HeaderMap,
@@ -395,20 +282,26 @@ pub async fn list_project_repositories(
         Ok(loaded) => loaded,
         Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
-    if !credentials.has_access_token {
+    if !credentials.is_project_auth_ready() {
         return Json(json!({
             "project_id": project_id,
             "configured": false,
+            "auth_mode": credentials.auth_mode.as_str(),
             "base_url": credentials.base_url,
             "items": [],
             "repositories": []
         }))
         .into_response();
     }
+    let (token, auth_kind) = match resolve_project_runtime_token(&state, &credentials).await {
+        Ok(pair) => pair,
+        Err((status, message)) => return error_response(status, message),
+    };
     match fetch_github_repositories(
         &state,
         &credentials.api_base_url,
-        &credentials.access_token,
+        &token,
+        auth_kind,
         query.search.as_deref().unwrap_or(""),
         query.page.unwrap_or(1),
         query.per_page.unwrap_or(50),
@@ -418,6 +311,7 @@ pub async fn list_project_repositories(
         Ok(items) => Json(json!({
             "project_id": project_id,
             "configured": true,
+            "auth_mode": credentials.auth_mode.as_str(),
             "base_url": credentials.base_url,
             "items": items,
             "repositories": items
@@ -446,10 +340,14 @@ pub async fn list_repository_branches(
         Ok(loaded) => loaded,
         Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
+    let (token, _) = match resolve_project_runtime_token(&state, &credentials).await {
+        Ok(pair) => pair,
+        Err((status, message)) => return error_response(status, message),
+    };
     let full_name = match resolve_repo_full_name(
         &state,
         &credentials.api_base_url,
-        &credentials.access_token,
+        &token,
         &json!({ "repository_id": repository_id }),
         None,
     )
@@ -461,7 +359,7 @@ pub async fn list_repository_branches(
     match fetch_github_branches(
         &state,
         &credentials.api_base_url,
-        &credentials.access_token,
+        &token,
         &full_name,
         query.search.as_deref(),
         query.page.unwrap_or(1),
@@ -493,10 +391,14 @@ pub async fn list_repository_commits(
         Ok(loaded) => loaded,
         Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
+    let (token, _) = match resolve_project_runtime_token(&state, &credentials).await {
+        Ok(pair) => pair,
+        Err((status, message)) => return error_response(status, message),
+    };
     let full_name = match resolve_repo_full_name(
         &state,
         &credentials.api_base_url,
-        &credentials.access_token,
+        &token,
         &json!({ "repository_id": repository_id }),
         None,
     )
@@ -519,7 +421,7 @@ pub async fn list_repository_commits(
         params.push(("sha".to_string(), sha.to_string()));
     }
     let url = format!("{}/repos/{full_name}/commits", credentials.api_base_url.trim_end_matches('/'));
-    let resp = match github_request(&state.http_client, reqwest::Method::GET, &url, &credentials.access_token)
+    let resp = match github_request(&state.http_client, reqwest::Method::GET, &url, &token)
         .query(&params)
         .send()
         .await
@@ -567,10 +469,10 @@ pub async fn internal_call_service(
     let payload = body.get("payload").cloned().unwrap_or_else(|| json!({}));
     match (service_name.as_str(), method) {
         ("git_provider.github" | "github.repositories", "list_repositories" | "list_projects") => {
-            let (base_url, api_base_url, token) =
+            let (base_url, api_base_url, token, auth_kind) =
                 match resolve_github_credentials_with_context(&state, &payload, None).await {
-                    Ok(triple) => triple,
-                    Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
+                    Ok(quad) => quad,
+                    Err((status, detail)) => return error_response(status, detail),
                 };
             if token.is_empty() {
                 return Json(json!({
@@ -586,7 +488,7 @@ pub async fn internal_call_service(
             let search = payload.get("search").and_then(Value::as_str).unwrap_or("");
             let page = payload.get("page").and_then(Value::as_u64).unwrap_or(1) as u32;
             let per_page = payload.get("per_page").and_then(Value::as_u64).unwrap_or(50) as u32;
-            match fetch_github_repositories(&state, &api_base_url, &token, search, page, per_page).await {
+            match fetch_github_repositories(&state, &api_base_url, &token, auth_kind, search, page, per_page).await {
                 Ok(items) => Json(json!({
                     "configured": true,
                     "label_zh": "GitHub",
@@ -600,13 +502,13 @@ pub async fn internal_call_service(
             }
         }
         ("git_provider.github" | "github.repositories", "list_branches") => {
-            let (_, api_base_url, token) =
+            let (_, api_base_url, token, _) =
                 match resolve_github_credentials_with_context(&state, &payload, None).await {
-                    Ok(triple) => triple,
-                    Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
+                    Ok(quad) => quad,
+                    Err((status, detail)) => return error_response(status, detail),
                 };
             if token.is_empty() {
-                return error_response(StatusCode::BAD_REQUEST, "当前项目尚未配置 GitHub Access Token。");
+                return error_response(StatusCode::BAD_REQUEST, "当前项目尚未完成 GitHub App 或 OAuth App 授权。");
             }
             let full_name = match resolve_repo_full_name(&state, &api_base_url, &token, &payload, None).await {
                 Ok(name) => name,

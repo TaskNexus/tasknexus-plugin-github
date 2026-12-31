@@ -4,34 +4,91 @@ use url::Url;
 
 use crate::GitHubPluginState;
 use crate::crypto::{decrypt_host_secret, encrypt_host_secret, mask_secret};
+use crate::github_app::normalize_pem_key;
 
 pub const PLUGIN_ID: &str = "github";
 pub const DEFAULT_BASE_URL: &str = "https://github.com";
 pub const DEFAULT_API_BASE_URL: &str = "https://api.github.com";
 pub const DEFAULT_GITHUB_SCOPES: &str = "repo read:user user:email workflow admin:repo_hook";
+pub const AUTH_MODE_OAUTH_APP: &str = "oauth_app";
+pub const AUTH_MODE_GITHUB_APP: &str = "github_app";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHubAuthMode {
+    OAuthApp,
+    GitHubApp,
+}
+
+impl GitHubAuthMode {
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+            "" | "oauth_app" => Ok(Self::OAuthApp),
+            "github_app" => Ok(Self::GitHubApp),
+            other => Err(format!(
+                "不支持的 GitHub 认证模式：{other}（仅支持 oauth_app 或 github_app）。"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OAuthApp => AUTH_MODE_OAUTH_APP,
+            Self::GitHubApp => AUTH_MODE_GITHUB_APP,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct GitHubProjectCredentials {
+    pub auth_mode: GitHubAuthMode,
     pub base_url: String,
     pub api_base_url: String,
     pub client_id: String,
     pub client_secret: String,
-    pub access_token: String,
-    pub webhook_secret: String,
     pub redirect_uri: String,
     pub scopes: String,
+    pub app_id: String,
+    pub installation_id: String,
+    pub app_private_key: String,
+    pub project_oauth_token: String,
+    pub project_oauth_refresh_token: String,
+    pub project_oauth_username: String,
+    pub project_oauth_avatar_url: String,
+    pub project_oauth_web_url: String,
+    pub project_oauth_connected_at: String,
+    pub project_oauth_expires_at: String,
+    pub webhook_secret: String,
     pub configured: bool,
-    pub has_access_token: bool,
+    pub github_app_configured: bool,
+    pub has_app_private_key: bool,
+    pub has_project_oauth_token: bool,
     pub has_webhook_secret: bool,
+}
+
+impl GitHubProjectCredentials {
+    pub fn is_project_auth_ready(&self) -> bool {
+        match self.auth_mode {
+            GitHubAuthMode::OAuthApp => self.has_project_oauth_token,
+            GitHubAuthMode::GitHubApp => self.github_app_configured,
+        }
+    }
 }
 
 pub fn default_github_project_config() -> Value {
     json!({
+        "auth_mode": AUTH_MODE_OAUTH_APP,
         "base_url": DEFAULT_BASE_URL,
         "api_base_url": "",
         "client_id": "",
         "redirect_uri": "",
-        "scopes": DEFAULT_GITHUB_SCOPES
+        "scopes": DEFAULT_GITHUB_SCOPES,
+        "app_id": "",
+        "installation_id": "",
+        "project_oauth_username": "",
+        "project_oauth_avatar_url": "",
+        "project_oauth_web_url": "",
+        "project_oauth_connected_at": "",
+        "project_oauth_expires_at": ""
     })
 }
 
@@ -86,6 +143,14 @@ pub fn is_same_github_host(repository_url: &str, base_url: &str) -> bool {
     repository_host == base_host
 }
 
+fn string_field(object: &Map<String, Value>, key: &str) -> String {
+    match object.get(key) {
+        Some(Value::String(text)) => text.trim().to_string(),
+        Some(Value::Number(num)) => num.to_string(),
+        _ => String::new(),
+    }
+}
+
 pub fn normalize_github_project_config(raw_config: &Value) -> Result<Value, String> {
     if raw_config.is_null() || raw_config.as_str() == Some("") {
         return Ok(default_github_project_config());
@@ -93,6 +158,7 @@ pub fn normalize_github_project_config(raw_config: &Value) -> Result<Value, Stri
     let Some(object) = raw_config.as_object() else {
         return Err("GitHub 项目配置必须是 JSON 对象。".to_string());
     };
+    let auth_mode = GitHubAuthMode::parse(object.get("auth_mode").and_then(Value::as_str))?;
     let raw_base = object
         .get("base_url")
         .or_else(|| object.get("github_url"))
@@ -101,11 +167,7 @@ pub fn normalize_github_project_config(raw_config: &Value) -> Result<Value, Stri
     if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
         return Err("base_url 必须以 http:// 或 https:// 开头。".to_string());
     }
-    let api_base_url = object
-        .get("api_base_url")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
+    let api_base_url = string_field(object, "api_base_url")
         .trim_end_matches('/')
         .to_string();
     if !api_base_url.is_empty()
@@ -114,18 +176,8 @@ pub fn normalize_github_project_config(raw_config: &Value) -> Result<Value, Stri
     {
         return Err("api_base_url 必须以 http:// 或 https:// 开头。".to_string());
     }
-    let client_id = object
-        .get("client_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let redirect_uri = object
-        .get("redirect_uri")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let client_id = string_field(object, "client_id");
+    let redirect_uri = string_field(object, "redirect_uri");
     if !redirect_uri.is_empty()
         && !redirect_uri.starts_with("http://")
         && !redirect_uri.starts_with("https://")
@@ -141,12 +193,23 @@ pub fn normalize_github_project_config(raw_config: &Value) -> Result<Value, Stri
             .collect::<Vec<&str>>()
             .join(" "),
     };
+    let app_id = string_field(object, "app_id");
+    let installation_id = string_field(object, "installation_id");
+
     Ok(json!({
+        "auth_mode": auth_mode.as_str(),
         "base_url": base_url,
         "api_base_url": api_base_url,
         "client_id": client_id,
         "redirect_uri": redirect_uri,
-        "scopes": scopes
+        "scopes": scopes,
+        "app_id": app_id,
+        "installation_id": installation_id,
+        "project_oauth_username": string_field(object, "project_oauth_username"),
+        "project_oauth_avatar_url": string_field(object, "project_oauth_avatar_url"),
+        "project_oauth_web_url": string_field(object, "project_oauth_web_url"),
+        "project_oauth_connected_at": string_field(object, "project_oauth_connected_at"),
+        "project_oauth_expires_at": string_field(object, "project_oauth_expires_at")
     }))
 }
 
@@ -164,31 +227,44 @@ pub fn is_github_credentials_complete(config: &Value, client_secret: &str) -> bo
     !client_id.is_empty() && !client_secret.trim().is_empty() && !redirect_uri.is_empty()
 }
 
+pub fn is_github_app_complete(config: &Value, private_key: &str) -> bool {
+    let app_id = config
+        .get("app_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let installation_id = config
+        .get("installation_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    !app_id.is_empty() && !installation_id.is_empty() && !private_key.trim().is_empty()
+}
+
 pub fn build_credentials_from_maps(config: &Value, secrets: &Value) -> GitHubProjectCredentials {
+    let empty_map = Map::new();
+    let cfg_map = config.as_object().unwrap_or(&empty_map);
+    let auth_mode = GitHubAuthMode::parse(config.get("auth_mode").and_then(Value::as_str))
+        .unwrap_or(GitHubAuthMode::OAuthApp);
     let base_url = normalize_github_base_url(
         config
             .get("base_url")
             .or_else(|| config.get("github_url"))
             .and_then(Value::as_str),
     );
-    let explicit_api_base = config.get("api_base_url").and_then(Value::as_str);
-    let api_base_url = derive_github_api_base_url(&base_url, explicit_api_base);
-    let client_id = config
-        .get("client_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let redirect_uri = config
-        .get("redirect_uri")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let api_base_url = derive_github_api_base_url(
+        &base_url,
+        config.get("api_base_url").and_then(Value::as_str),
+    );
+    let client_id = string_field(cfg_map, "client_id");
+    let redirect_uri = string_field(cfg_map, "redirect_uri");
     let scopes = match config.get("scopes").and_then(Value::as_str) {
         Some(value) => value.split_whitespace().collect::<Vec<&str>>().join(" "),
         None => DEFAULT_GITHUB_SCOPES.to_string(),
     };
+    let app_id = string_field(cfg_map, "app_id");
+    let installation_id = string_field(cfg_map, "installation_id");
+
     let client_secret = secrets
         .get("client_secret")
         .or_else(|| secrets.get("client_secret_encrypted"))
@@ -196,11 +272,23 @@ pub fn build_credentials_from_maps(config: &Value, secrets: &Value) -> GitHubPro
         .unwrap_or("")
         .trim()
         .to_string();
-    let access_token = secrets
-        .get("access_token")
-        .or_else(|| secrets.get("access_token_encrypted"))
-        .or_else(|| config.get("access_token"))
-        .or_else(|| config.get("token"))
+    let app_private_key = normalize_pem_key(
+        secrets
+            .get("app_private_key")
+            .or_else(|| secrets.get("app_private_key_encrypted"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    );
+    let project_oauth_token = secrets
+        .get("project_oauth_token")
+        .or_else(|| secrets.get("project_oauth_token_encrypted"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let project_oauth_refresh_token = secrets
+        .get("project_oauth_refresh_token")
+        .or_else(|| secrets.get("project_oauth_refresh_token_encrypted"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
@@ -213,20 +301,36 @@ pub fn build_credentials_from_maps(config: &Value, secrets: &Value) -> GitHubPro
         .unwrap_or("")
         .trim()
         .to_string();
+
     let configured = !client_id.is_empty() && !client_secret.is_empty() && !redirect_uri.is_empty();
-    let has_access_token = !access_token.is_empty();
+    let has_app_private_key = !app_private_key.is_empty();
+    let github_app_configured = !app_id.is_empty() && !installation_id.is_empty() && has_app_private_key;
+    let has_project_oauth_token = !project_oauth_token.is_empty();
     let has_webhook_secret = !webhook_secret.is_empty();
+
     GitHubProjectCredentials {
+        auth_mode,
         base_url,
         api_base_url,
         client_id,
         client_secret,
-        access_token,
-        webhook_secret,
         redirect_uri,
         scopes,
+        app_id,
+        installation_id,
+        app_private_key,
+        project_oauth_token,
+        project_oauth_refresh_token,
+        project_oauth_username: string_field(cfg_map, "project_oauth_username"),
+        project_oauth_avatar_url: string_field(cfg_map, "project_oauth_avatar_url"),
+        project_oauth_web_url: string_field(cfg_map, "project_oauth_web_url"),
+        project_oauth_connected_at: string_field(cfg_map, "project_oauth_connected_at"),
+        project_oauth_expires_at: string_field(cfg_map, "project_oauth_expires_at"),
+        webhook_secret,
         configured,
-        has_access_token,
+        github_app_configured,
+        has_app_private_key,
+        has_project_oauth_token,
         has_webhook_secret,
     }
 }
@@ -272,12 +376,20 @@ pub async fn serialize_config_with_secrets(
         "client_secret",
     )
     .await?;
-    let access_token = resolve_secret_from_map(
+    let app_private_key = resolve_secret_from_map(
         http_client,
         host_url,
         raw_secrets,
-        "access_token_encrypted",
-        "access_token",
+        "app_private_key_encrypted",
+        "app_private_key",
+    )
+    .await?;
+    let project_oauth_token = resolve_secret_from_map(
+        http_client,
+        host_url,
+        raw_secrets,
+        "project_oauth_token_encrypted",
+        "project_oauth_token",
     )
     .await?;
     let webhook_secret = resolve_secret_from_map(
@@ -288,15 +400,30 @@ pub async fn serialize_config_with_secrets(
         "webhook_secret",
     )
     .await?;
+
     let mut result = normalized.as_object().cloned().unwrap_or_default();
     let has_client_secret = !client_secret.is_empty();
-    let has_access_token = !access_token.is_empty();
+    let has_app_private_key = !app_private_key.is_empty();
+    let has_project_oauth_token = !project_oauth_token.is_empty();
     let has_webhook_secret = !webhook_secret.is_empty();
+    let auth_mode = GitHubAuthMode::parse(normalized.get("auth_mode").and_then(Value::as_str))
+        .unwrap_or(GitHubAuthMode::OAuthApp);
+    let github_app_configured = is_github_app_complete(&normalized, &app_private_key);
+    let project_auth_ready = match auth_mode {
+        GitHubAuthMode::OAuthApp => has_project_oauth_token,
+        GitHubAuthMode::GitHubApp => github_app_configured,
+    };
+
     result.insert("client_secret".to_string(), json!(mask_secret(&client_secret)));
     result.insert("has_client_secret".to_string(), json!(has_client_secret));
-    result.insert("access_token".to_string(), json!(mask_secret(&access_token)));
-    result.insert("has_access_token".to_string(), json!(has_access_token));
-    result.insert("has_token".to_string(), json!(has_access_token));
+    result.insert(
+        "app_private_key".to_string(),
+        json!(if has_app_private_key { "-----BEGIN RSA PRIVATE KEY-----***" } else { "" }),
+    );
+    result.insert("has_app_private_key".to_string(), json!(has_app_private_key));
+    result.insert("github_app_configured".to_string(), json!(github_app_configured));
+    result.insert("has_project_oauth_token".to_string(), json!(has_project_oauth_token));
+    result.insert("project_auth_ready".to_string(), json!(project_auth_ready));
     result.insert("webhook_secret".to_string(), json!(mask_secret(&webhook_secret)));
     result.insert("has_webhook_secret".to_string(), json!(has_webhook_secret));
     result.insert(
@@ -311,6 +438,7 @@ struct SecretFieldSpec<'a> {
     field_names: &'a [&'a str],
     clear_flags: &'a [&'a str],
     keep_flag: &'a str,
+    normalize_pem: bool,
 }
 
 async fn apply_secret_update(
@@ -339,7 +467,16 @@ async fn apply_secret_update(
     };
     let trimmed = incoming_value.as_str().unwrap_or("").trim();
     if !trimmed.is_empty() && !trimmed.ends_with("***") {
-        let encrypted = encrypt_host_secret(http_client, host_url, trimmed).await?;
+        let secret_to_store = if spec.normalize_pem {
+            let normalized = normalize_pem_key(trimmed);
+            jsonwebtoken::EncodingKey::from_rsa_pem(normalized.as_bytes()).map_err(|error| {
+                format!("GitHub App Private Key 格式无效（需为 PKCS#1 或 PKCS#8 RSA PEM）：{error}")
+            })?;
+            normalized
+        } else {
+            trimmed.to_string()
+        };
+        let encrypted = encrypt_host_secret(http_client, host_url, &secret_to_store).await?;
         next_secrets.insert(spec.encrypted_key.to_string(), Value::String(encrypted));
     } else if trimmed.is_empty()
         && !incoming_object
@@ -365,10 +502,44 @@ pub async fn validate_and_split_config(
     let base_existing = normalize_github_project_config(existing_config)?;
     let mut merged = base_existing.as_object().cloned().unwrap_or_default();
     for (key, value) in incoming_object {
+        if matches!(
+            key.as_str(),
+            "project_oauth_username"
+                | "project_oauth_avatar_url"
+                | "project_oauth_web_url"
+                | "project_oauth_connected_at"
+                | "project_oauth_expires_at"
+        ) {
+            continue;
+        }
         merged.insert(key.clone(), value.clone());
     }
-    let normalized_config = normalize_github_project_config(&Value::Object(merged))?;
+    let mut normalized_config = normalize_github_project_config(&Value::Object(merged))?;
     let mut next_secrets = existing_secrets.as_object().cloned().unwrap_or_default();
+
+    // Pure App mode: never store legacy manual PAT keys
+    next_secrets.remove("access_token_encrypted");
+    next_secrets.remove("access_token");
+
+    if incoming_object
+        .get("clear_project_oauth_token")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        next_secrets.remove("project_oauth_token_encrypted");
+        next_secrets.remove("project_oauth_refresh_token_encrypted");
+        if let Some(obj) = normalized_config.as_object_mut() {
+            for key in [
+                "project_oauth_username",
+                "project_oauth_avatar_url",
+                "project_oauth_web_url",
+                "project_oauth_connected_at",
+                "project_oauth_expires_at",
+            ] {
+                obj.insert(key.to_string(), json!(""));
+            }
+        }
+    }
 
     let specs = [
         SecretFieldSpec {
@@ -376,18 +547,21 @@ pub async fn validate_and_split_config(
             field_names: &["client_secret"],
             clear_flags: &["clear_client_secret"],
             keep_flag: "keep_existing_secret",
+            normalize_pem: false,
         },
         SecretFieldSpec {
-            encrypted_key: "access_token_encrypted",
-            field_names: &["access_token", "token"],
-            clear_flags: &["clear_access_token", "clear_token"],
-            keep_flag: "keep_existing_access_token",
+            encrypted_key: "app_private_key_encrypted",
+            field_names: &["app_private_key", "private_key"],
+            clear_flags: &["clear_app_private_key", "clear_private_key"],
+            keep_flag: "keep_existing_app_private_key",
+            normalize_pem: true,
         },
         SecretFieldSpec {
             encrypted_key: "webhook_secret_encrypted",
             field_names: &["webhook_secret"],
             clear_flags: &["clear_webhook_secret"],
             keep_flag: "keep_existing_webhook_secret",
+            normalize_pem: false,
         },
     ];
     for spec in &specs {
@@ -411,7 +585,9 @@ async fn decrypt_db_secrets(
     let mut secrets = raw_secrets.clone();
     for (encrypted_key, plain_key) in [
         ("client_secret_encrypted", "client_secret"),
-        ("access_token_encrypted", "access_token"),
+        ("app_private_key_encrypted", "app_private_key"),
+        ("project_oauth_token_encrypted", "project_oauth_token"),
+        ("project_oauth_refresh_token_encrypted", "project_oauth_refresh_token"),
         ("webhook_secret_encrypted", "webhook_secret"),
     ] {
         if let Some(encrypted) = secrets
@@ -467,6 +643,10 @@ pub async fn load_project_credentials(
             let secrets = decrypt_db_secrets(state, &raw_secrets).await?;
             return Ok(build_credentials_from_maps(&config, &secrets));
         }
+    }
+
+    if let Some(mem) = state.project_configs.get(&project_id) {
+        return Ok(build_credentials_from_maps(&mem.0, &mem.1));
     }
 
     Ok(build_credentials_from_maps(&json!({}), &json!({})))
